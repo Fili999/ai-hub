@@ -20,6 +20,7 @@ import {
 } from '../scripts/lib/ram.mjs';
 import {
   ROM_BASELINE_PARTS,
+  ROM_MAX_ENTRIES,
   ROM_MAX_HASH_BYTES,
   inspectMemoryArchitecture,
   lockRomFiles,
@@ -520,4 +521,34 @@ test('ROM special non-regular file (socket) is flagged unverifiable and marks in
     await new Promise((r) => srv.close(r));
     fs.rmSync(sockPath, { force: true });
   }
+});
+
+test('ROM max-entries limit: directory exceeding ROM_MAX_ENTRIES stops streaming, flags max-entries unverifiable, and marks incomplete', () => {
+  const root = makeHub();
+  write(root, 'AGENTS.md', '# Policy\n');
+  const wfDir = path.join(root, 'workflows');
+  fs.mkdirSync(wfDir, { recursive: true });
+  for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(wfDir, `w-${i}.md`), `# W${i}\n`);
+
+  // 1. Tight custom cap stops immediately at maxEntries and refuses partial baseline
+  const rSmall = verifyRomIntegrity(root, { maxEntries: 5 });
+  assert.equal(rSmall.status, 'incomplete');
+  assert.equal(rSmall.verified, false);
+  assert.equal(rSmall.ok, false);
+  assert.ok(rSmall.unverifiable.some((u) => u.reason === 'max-entries'));
+  assert.ok(rSmall.checkedCount <= 5, 'bounded number of hashed files');
+  assert.throws(() => recordRomBaseline(root, { maxEntries: 5 }), /unverifiable/i);
+
+  // 2. Real directory exceeding default ROM_MAX_ENTRIES (2000) triggers max-entries and CLI exit code 1
+  for (let i = 12; i < ROM_MAX_ENTRIES + 5; i++) {
+    fs.writeFileSync(path.join(wfDir, `w-${i}.md`), 'x');
+  }
+  const rDefault = verifyRomIntegrity(root);
+  assert.equal(rDefault.status, 'incomplete');
+  assert.equal(rDefault.verified, false);
+  assert.ok(rDefault.unverifiable.some((u) => u.reason === 'max-entries'));
+  assert.ok(memoryArchitectureProblems(root).some((p) => p.level === 'error' && /max-entries/i.test(p.message)));
+  const cli = run('memory.mjs', ['rom', 'verify', '--json'], { root });
+  assert.equal(cli.code, 1);
+  assert.equal(JSON.parse(cli.out).status, 'incomplete');
 });

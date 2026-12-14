@@ -52,10 +52,7 @@ if (cmd === 'layers') {
       `SSD: ${arch.layers.SSD.notesCount} notes (~${arch.layers.SSD.estimatedTokens} est. tok, mode ${arch.layers.SSD.mode}, write ${arch.layers.SSD.writePolicy})`,
     ].join('\n'),
   );
-  process.exit(0);
-}
-
-if (cmd === 'rom') {
+} else if (cmd === 'rom') {
   const [sub] = rest;
   try {
     if (sub === 'verify' || !sub) {
@@ -76,7 +73,7 @@ if (cmd === 'rom') {
           summaryLine,
         ].join('\n'),
       );
-      process.exit(res.status === 'verified' ? 0 : 1);
+      process.exitCode = res.status === 'verified' ? 0 : 1;
     } else if (sub === 'baseline') {
       const res = recordRomBaseline(HUB_ROOT);
       out({ ok: true, ...res }, `✔ ROM SHA-256 baseline recorded for ${res.count} policy files.`);
@@ -88,16 +85,13 @@ if (cmd === 'rom') {
       out({ ok: true, ...res }, `✔ Unlocked ${res.unlocked.length} ROM policy files for authorized user editing (0644).`);
     } else {
       console.error(t('memory.usage'));
-      process.exit(2);
+      process.exitCode = 2;
     }
-    process.exit(0);
   } catch (e) {
     console.error(`✖ ${e.message}`);
-    process.exit(2);
+    process.exitCode = 2;
   }
-}
-
-if (cmd === 'ram') {
+} else if (cmd === 'ram') {
   const [sub, ...subRest] = rest;
   const callerAgent = str(flags['as-agent']) ?? null;
   const callerActor = callerAgent ? 'agent' : str(flags.actor) === 'agent' ? 'agent' : 'user';
@@ -212,45 +206,42 @@ if (cmd === 'ram') {
       );
     } else {
       console.error(t('memory.usage'));
-      process.exit(2);
+      process.exitCode = 2;
     }
-    process.exit(0);
   } catch (e) {
     if (e instanceof PermissionError) {
       console.error(`✖ ${e.message}`);
-      process.exit(3);
-    }
-    if (e instanceof RamError) {
+      process.exitCode = 3;
+    } else if (e instanceof RamError) {
       console.error(`✖ ${e.message}`);
-      process.exit(2);
+      process.exitCode = 2;
+    } else {
+      throw e;
     }
-    throw e;
   }
-}
-
-if (readSettings(HUB_ROOT)['memory.mode'] === 'off') {
+} else if (readSettings(HUB_ROOT)['memory.mode'] === 'off') {
   console.error(t('memory.disabledInSettings'));
-  process.exit(3);
-}
-
-try {
-  if (cmd === 'search' || cmd === 'list') {
-    const { notes } = readNotes(HUB_ROOT);
-    const opts = { type: str(flags.type), tag: str(flags.tag), project: str(flags.project), limit: Number(flags.limit) > 0 ? Number(flags.limit) : cmd === 'list' ? 1000 : 5 };
-    const hits = searchMemory(notes, cmd === 'search' ? rest.join(' ') : '', opts);
-    out(hits, hits.length ? hits.map((h) => `${TYPES[h.type].label} · ${h.date ?? ''} · ${h.title}${h.tags.length ? ` [${h.tags.join(', ')}]` : ''}\n  ${h.file}\n  ${h.excerpt}`).join('\n') : t('memory.noNotesFound'));
-  } else if (cmd === 'add') {
-    const file = addNote(HUB_ROOT, { type: str(flags.type), title: str(flags.title), body: str(flags.body), tags: str(flags.tags) ?? [], project: str(flags.project) });
-    out({ ok: true, file }, t('memory.noteSaved', { file }));
-  } else if (cmd === 'append') {
-    const file = appendNote(HUB_ROOT, rest.join(' '), str(flags.body));
-    out({ ok: true, file }, t('memory.noteUpdated', { file }));
-  } else {
-    console.error(t('memory.usage'));
-    process.exit(2);
+  process.exitCode = 3;
+} else {
+  try {
+    if (cmd === 'search' || cmd === 'list') {
+      const { notes } = readNotes(HUB_ROOT);
+      const opts = { type: str(flags.type), tag: str(flags.tag), project: str(flags.project), limit: Number(flags.limit) > 0 ? Number(flags.limit) : cmd === 'list' ? 1000 : 5 };
+      const hits = searchMemory(notes, cmd === 'search' ? rest.join(' ') : '', opts);
+      out(hits, hits.length ? hits.map((h) => `${TYPES[h.type].label} · ${h.date ?? ''} · ${h.title}${h.tags.length ? ` [${h.tags.join(', ')}]` : ''}\n  ${h.file}\n  ${h.excerpt}`).join('\n') : t('memory.noNotesFound'));
+    } else if (cmd === 'add') {
+      const file = addNote(HUB_ROOT, { type: str(flags.type), title: str(flags.title), body: str(flags.body), tags: str(flags.tags) ?? [], project: str(flags.project) });
+      out({ ok: true, file }, t('memory.noteSaved', { file }));
+    } else if (cmd === 'append') {
+      const file = appendNote(HUB_ROOT, rest.join(' '), str(flags.body));
+      out({ ok: true, file }, t('memory.noteUpdated', { file }));
+    } else {
+      console.error(t('memory.usage'));
+      process.exitCode = 2;
+    }
+  } catch (e) {
+    if (!(e instanceof MemoryError)) throw e;
+    console.error(`✖ ${e.message}`);
+    process.exitCode = 2;
   }
-} catch (e) {
-  if (!(e instanceof MemoryError)) throw e;
-  console.error(`✖ ${e.message}`);
-  process.exit(2);
 }
