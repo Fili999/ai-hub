@@ -7,7 +7,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { ensureIndex } from './scan.mjs';
 import { readSettings } from './settings.mjs';
-import { MEMORY_DIR, MemoryError, TYPES, addNote, appendNote, memorySecret, readNotes } from './memory.mjs';
+import { MEMORY_DIR, MemoryError, TYPES, addNote, appendNote, ensureMemoryIndex, memorySecret } from './memory.mjs';
 import {
   RAM_META_FILE,
   RAM_PARTS,
@@ -15,6 +15,7 @@ import {
   RAM_TELEMETRY_FILE,
   RamError,
   appendRamEntry,
+  assertRamSessionAccess,
   listRamSessions,
   writeRamEntry,
 } from './ram.mjs';
@@ -123,7 +124,7 @@ function buildToolsRuntimeDoc(root, settings) {
 }
 
 function projectBuckets(root) {
-  const { notes } = readNotes(root);
+  const { entries: notes } = ensureMemoryIndex(root);
   const map = new Map();
   for (const n of notes) {
     const key = n.project || 'general';
@@ -137,7 +138,7 @@ function projectBuckets(root) {
       layer: LAYERS.SSD,
       noteType: n.type,
       title: n.title,
-      tags: n.tags,
+      tags: n.tags ?? [],
       project: key,
     });
   }
@@ -380,7 +381,7 @@ function makeDirEntry(vpath, name, extra = {}) {
 /**
  * `ls`: lists resources and directories at a virtual path with compact metadata.
  */
-export function ls(root, rawVpath = '/', { actor = 'agent', recursive = false, depth = 1 } = {}) {
+export function ls(root, rawVpath = '/', { actor = 'agent', agent = null, recursive = false, depth = 1 } = {}) {
   const t = tFor(root);
   const settings = readSettings(root);
   const resolved = resolveVPath(root, rawVpath, { actor, settings });
@@ -388,6 +389,9 @@ export function ls(root, rawVpath = '/', { actor = 'agent', recursive = false, d
 
   if (resolved.kind === 'missing') {
     throw new VfsError(t('vfs.notFound', { path: resolved.vpath }), 'ENOENT');
+  }
+  if (resolved.mountPrefix === '/memory/ram' && resolved.tail.length >= 1) {
+    assertRamSessionAccess(root, resolved.tail[0], { actor, agent, t });
   }
 
   if (resolved.kind === 'virtual-dir') {
@@ -496,6 +500,16 @@ export function ls(root, rawVpath = '/', { actor = 'agent', recursive = false, d
         if (ent.isSymbolicLink()) continue; // never expose or traverse symlinks
         if (ent.name === '.git' || ent.name === 'node_modules' || ent.name === '.obsidian' || ent.name === '.DS_Store' || ent.name === 'Thumbs.db') continue;
         if (resolved.layer === LAYERS.RAM && (ent.name === RAM_META_FILE || ent.name === RAM_TELEMETRY_FILE || ent.name.startsWith('.'))) continue;
+        // Enforce per-session privacy when listing /memory/ram root
+        let ramMeta = null;
+        if (resolved.mountPrefix === '/memory/ram' && resolved.tail.length === 0 && ent.isDirectory()) {
+          try {
+            ramMeta = assertRamSessionAccess(root, ent.name, { actor, agent, t });
+          } catch (e) {
+            if (e instanceof PermissionError) continue;
+            throw e;
+          }
+        }
         const childVpath = `${resolved.vpath}/${ent.name}`;
         const childRel = `${resolved.relPath}/${ent.name}`;
         const childMeta = classifyHubPath(childRel);
@@ -509,6 +523,7 @@ export function ls(root, rawVpath = '/', { actor = 'agent', recursive = false, d
             layer: childMeta.layer,
             protection: childMeta.protection,
             access: childAccess,
+            ...(ramMeta ? { visibility: ramMeta.visibility ?? 'shared', ownerAgent: ramMeta.ownerAgent || ramMeta.agent || '' } : {}),
           });
         } else if (ent.isFile()) {
           let st;
@@ -542,7 +557,7 @@ export function ls(root, rawVpath = '/', { actor = 'agent', recursive = false, d
       expanded.push(e);
       if (e.type === 'dir') {
         try {
-          const sub = ls(root, e.vpath, { actor, recursive: true, depth: depth - 1 });
+          const sub = ls(root, e.vpath, { actor, agent, recursive: true, depth: depth - 1 });
           expanded.push(...sub.entries);
         } catch {
           /* unreadable subdir */
@@ -559,13 +574,16 @@ export function ls(root, rawVpath = '/', { actor = 'agent', recursive = false, d
  * `cat`: safely reads a file with symlink/junction protection, size caps, optional line range / excerpting,
  * and optional metadata-only inspection (for progressive disclosure).
  */
-export function cat(root, rawVpath, { actor = 'agent', startLine = null, endLine = null, maxBytes = VFS_MAX_READ_BYTES, maxChars = null, metadataOnly = false } = {}) {
+export function cat(root, rawVpath, { actor = 'agent', agent = null, startLine = null, endLine = null, maxBytes = VFS_MAX_READ_BYTES, maxChars = null, metadataOnly = false } = {}) {
   const t0 = performance.now();
   const t = tFor(root);
   const settings = readSettings(root);
   const resolved = resolveVPath(root, rawVpath, { actor, settings });
   if (resolved.kind === 'missing') throw new VfsError(t('vfs.notFound', { path: resolved.vpath }), 'ENOENT');
   if (resolved.type === 'dir' && resolved.kind !== 'physical') throw new VfsError(t('vfs.isDirectory', { path: resolved.vpath }), 'EISDIR');
+  if (resolved.mountPrefix === '/memory/ram' && resolved.tail.length >= 1) {
+    assertRamSessionAccess(root, resolved.tail[0], { actor, agent, t });
+  }
 
   if (resolved.kind === 'virtual-file') {
     const raw = resolved.contentFn();
@@ -670,7 +688,7 @@ export function cat(root, rawVpath, { actor = 'agent', startLine = null, endLine
 }
 
 /** Collects unique readable files under a virtual path (bounded, skips duplicates across aliases). */
-function collectFiles(root, startVpath, { actor = 'agent', maxFiles = VFS_MAX_GREP_FILES, layer = null } = {}) {
+function collectFiles(root, startVpath, { actor = 'agent', agent = null, maxFiles = VFS_MAX_GREP_FILES, layer = null } = {}) {
   const files = [];
   const seenRel = new Set();
   const seenDirs = new Set();
@@ -679,7 +697,7 @@ function collectFiles(root, startVpath, { actor = 'agent', maxFiles = VFS_MAX_GR
     if (depth > 8 || files.length >= maxFiles) return;
     let listed;
     try {
-      listed = ls(root, vp, { actor });
+      listed = ls(root, vp, { actor, agent });
     } catch {
       return;
     }
@@ -704,8 +722,11 @@ function collectFiles(root, startVpath, { actor = 'agent', maxFiles = VFS_MAX_GR
 
   const start = resolveVPath(root, startVpath, { actor });
   if (start.kind === 'missing') return files;
+  if (start.mountPrefix === '/memory/ram' && start.tail.length >= 1) {
+    assertRamSessionAccess(root, start.tail[0], { actor, agent, t: tFor(root) });
+  }
   if (start.kind === 'virtual-file' || (start.kind === 'physical' && guardedStat(root, start.relParts, tFor(root))?.stat.isFile())) {
-    const single = ls(root, startVpath, { actor }).entries[0];
+    const single = ls(root, startVpath, { actor, agent }).entries[0];
     if (single && (!layer || single.layer === layer)) files.push(single);
     return files;
   }
@@ -721,7 +742,7 @@ export function grep(
   root,
   pattern,
   rawVpath = '/',
-  { actor = 'agent', caseSensitive = false, regex = false, maxMatches = 50, maxFiles = VFS_MAX_GREP_FILES, contextLines = 0, layer = null } = {},
+  { actor = 'agent', agent = null, caseSensitive = false, regex = false, maxMatches = 50, maxFiles = VFS_MAX_GREP_FILES, contextLines = 0, layer = null } = {},
 ) {
   const t0 = performance.now();
   const t = tFor(root);
@@ -743,7 +764,7 @@ export function grep(
   }
 
   const vpath = normalizeVPath(rawVpath, t);
-  const candidates = collectFiles(root, vpath, { actor, maxFiles: Math.min(maxFiles, VFS_MAX_GREP_FILES), layer });
+  const candidates = collectFiles(root, vpath, { actor, agent, maxFiles: Math.min(maxFiles, VFS_MAX_GREP_FILES), layer });
   const matches = [];
   let bytesBudget = VFS_MAX_GREP_BYTES;
   let filesScanned = 0;
@@ -758,7 +779,7 @@ export function grep(
     if (BINARY_SKIP_RE.test(f.name) || (!TEXT_EXT_RE.test(f.name) && f.size > 32 * 1024)) continue;
     let res;
     try {
-      res = cat(root, f.vpath, { actor, maxBytes: Math.min(VFS_MAX_READ_BYTES, bytesBudget) });
+      res = cat(root, f.vpath, { actor, agent, maxBytes: Math.min(VFS_MAX_READ_BYTES, bytesBudget) });
     } catch {
       continue;
     }
@@ -806,14 +827,14 @@ export function grep(
  * `find`: locates resources by name, type, layer, tag, project, capability, category, or access
  * using the authoritative catalog index and metadata (never reading full file bodies).
  */
-export function find(root, query = {}, rawVpath = '/', { actor = 'agent' } = {}) {
+export function find(root, query = {}, rawVpath = '/', { actor = 'agent', agent = null } = {}) {
   const t0 = performance.now();
   const t = tFor(root);
   const vpath = normalizeVPath(rawVpath, t);
   const settings = readSettings(root);
   const index = ensureIndex(root);
-  const { notes } = readNotes(root);
-  const ramSessions = listRamSessions(root);
+  const { entries: notes } = ensureMemoryIndex(root);
+  const ramSessions = listRamSessions(root, { actor, agent });
 
   const nameNeedle = query.name ? String(query.name).toLowerCase() : '';
   const wantType = query.type ? String(query.type).toLowerCase() : '';
@@ -918,7 +939,7 @@ export function find(root, query = {}, rawVpath = '/', { actor = 'agent' } = {})
     });
   }
 
-  // 3. SSD persistent memory notes
+  // 3. SSD persistent memory notes (from lightweight metadata index — zero full body reads)
   for (const n of notes) {
     const vp = `/memory/ssd/${n.file.replace(new RegExp(`^${MEMORY_DIR}/`), '')}`;
     const meta = classifyHubPath(n.file);
@@ -933,13 +954,13 @@ export function find(root, query = {}, rawVpath = '/', { actor = 'agent' } = {})
       protection: meta.protection,
       access: effectiveAccess(meta, settings, { actor, mountWritable: true }),
       project: n.project,
-      tags: n.tags,
+      tags: n.tags ?? [],
       date: n.date,
-      tokensEstimate: estimateTokens(n.body.length + n.title.length),
+      tokensEstimate: n.estimatedTokens ?? estimateTokens((n.bodyChars ?? 0) + n.title.length),
     });
   }
 
-  // 4. RAM session entries
+  // 4. RAM session entries (already filtered by visibility / agent ownership)
   for (const sess of ramSessions) {
     for (const ent of sess.entries) {
       const vp = `/memory/ram/${sess.sessionId}/${ent.name}`;
@@ -949,13 +970,15 @@ export function find(root, query = {}, rawVpath = '/', { actor = 'agent' } = {})
         relPath: `${RAM_REL_DIR}/${sess.sessionId}/${ent.name}`,
         name: ent.name,
         sessionId: sess.sessionId,
+        visibility: sess.visibility,
+        ownerAgent: sess.ownerAgent,
         type: 'scratchpad',
         layer: LAYERS.RAM,
         protection: meta.protection,
         access: effectiveAccess(meta, settings, { actor, mountWritable: true }),
         size: ent.size,
         tokensEstimate: ent.tokensEstimate,
-        tags: ['ram', sess.sessionId],
+        tags: ['ram', sess.sessionId, sess.visibility],
       });
     }
   }
@@ -991,7 +1014,7 @@ export function write(
   root,
   rawVpath,
   content,
-  { actor = 'agent', overwrite = false, type = null, title = null, tags = [], project = '', task, agent, now = new Date(), maxBytes = VFS_MAX_WRITE_BYTES } = {},
+  { actor = 'agent', overwrite = false, type = null, title = null, tags = [], project = '', task, agent, visibility, allowedAgents, now = new Date(), maxBytes = VFS_MAX_WRITE_BYTES } = {},
 ) {
   const t = tFor(root);
   const settings = readSettings(root);
@@ -1011,7 +1034,17 @@ export function write(
     if (resolved.tail.length < 2) throw new VfsError(t('vfs.ramNeedSessionFile'), 'EINVAL');
     const [sessionId, ...entryParts] = resolved.tail;
     try {
-      return writeRamEntry(root, sessionId, entryParts.join('/'), content, { overwrite, task, agent, now, maxBytes, settings });
+      return writeRamEntry(root, sessionId, entryParts.join('/'), content, {
+        overwrite,
+        task,
+        agent,
+        visibility,
+        allowedAgents,
+        actor,
+        now,
+        maxBytes,
+        settings,
+      });
     } catch (e) {
       if (e instanceof RamError) throw new VfsError(e.message, 'EINVAL');
       throw e;
@@ -1062,7 +1095,7 @@ export function write(
 /**
  * `append`: safely appends to an authorized file in RAM or SSD without overwriting existing content or following links.
  */
-export function append(root, rawVpath, content, { actor = 'agent', createIfMissing = false, now = new Date(), maxBytes = VFS_MAX_WRITE_BYTES } = {}) {
+export function append(root, rawVpath, content, { actor = 'agent', agent = null, createIfMissing = false, now = new Date(), maxBytes = VFS_MAX_WRITE_BYTES } = {}) {
   const t = tFor(root);
   const settings = readSettings(root);
   const resolved = resolveVPath(root, rawVpath, { actor, settings });
@@ -1081,7 +1114,7 @@ export function append(root, rawVpath, content, { actor = 'agent', createIfMissi
     if (resolved.tail.length < 2) throw new VfsError(t('vfs.ramNeedSessionFile'), 'EINVAL');
     const [sessionId, ...entryParts] = resolved.tail;
     try {
-      return appendRamEntry(root, sessionId, entryParts.join('/'), content, { createIfMissing, now, maxBytes, settings });
+      return appendRamEntry(root, sessionId, entryParts.join('/'), content, { createIfMissing, actor, agent, now, maxBytes, settings });
     } catch (e) {
       if (e instanceof RamError) throw new VfsError(e.message, 'EINVAL');
       throw e;
@@ -1104,18 +1137,21 @@ export function append(root, rawVpath, content, { actor = 'agent', createIfMissi
 /**
  * `tree`: hierarchical overview of the logical filesystem starting at `rawVpath`.
  */
-export function tree(root, rawVpath = '/', { actor = 'agent', maxDepth = 4, maxNodes = 400 } = {}) {
+export function tree(root, rawVpath = '/', { actor = 'agent', agent = null, maxDepth = 4, maxNodes = 400 } = {}) {
   const t = tFor(root);
   const vpath = normalizeVPath(rawVpath, t);
   const settings = readSettings(root);
   const start = resolveVPath(root, vpath, { actor, settings });
   if (start.kind === 'missing') throw new VfsError(t('vfs.notFound', { path: vpath }), 'ENOENT');
+  if (start.mountPrefix === '/memory/ram' && start.tail.length >= 1) {
+    assertRamSessionAccess(root, start.tail[0], { actor, agent, t });
+  }
 
   const counts = { dirs: 0, files: 0, truncated: false };
   let nodes = 0;
 
   function build(vp, depth) {
-    const listed = ls(root, vp, { actor });
+    const listed = ls(root, vp, { actor, agent });
     const children = [];
     for (const ent of listed.entries) {
       if (nodes >= maxNodes) {

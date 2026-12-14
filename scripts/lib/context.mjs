@@ -13,7 +13,7 @@ import { route } from './route.mjs';
 import { contextBudgetPolicy } from './budget.mjs';
 import { loadTeams } from './teams.mjs';
 import { readEvaluations } from './evaluation.mjs';
-import { MEMORY_DIR, readNotes, searchMemory } from './memory.mjs';
+import { MEMORY_DIR, ensureMemoryIndex, searchMemoryIndex } from './memory.mjs';
 import { RAM_REL_DIR, listRamSessions, recordRetrievalMetric } from './ram.mjs';
 import { inspectRom } from './memory-manager.mjs';
 import { cat, normalizeVPath } from './vfs.mjs';
@@ -140,14 +140,15 @@ export function buildContextPlan(
   const effectiveBudgetMode = contextBudget ?? settings['tokens.contextBudget'] ?? 'auto';
   const policy = contextBudgetPolicy(effectiveSaving, effectiveBudgetMode);
 
-  // ---------------- Stage 1: Compact index discovery (zero full-file reads) ----------------
+  // ---------------- Stage 1: Compact index discovery (zero full-file reads for cached catalog & SSD notes) ----------------
   const index = ensureIndex(root);
   const config = readJson(path.join(root, 'hub.config.json'), { categories: {}, synonymGroups: [] });
   const teams = loadTeams(root).teams;
   const history = settings['quality.recordEvaluations'] ? readEvaluations(root).list : [];
   const rom = inspectRom(root, settings);
-  const { notes: ssdNotes } = readNotes(root);
-  const ramSessions = settings['memory.ramEnabled'] !== false ? listRamSessions(root).filter((s) => !s.expired) : [];
+  const memIndex = ensureMemoryIndex(root);
+  const ssdNotes = memIndex.entries;
+  const ramSessions = settings['memory.ramEnabled'] !== false ? listRamSessions(root, { actor, agent }).filter((s) => !s.expired) : [];
 
   const qText = String(query ?? '').trim();
   const routing = qText
@@ -182,7 +183,7 @@ export function buildContextPlan(
 
   // Baseline naive tokens: what loading all catalog bodies + ROM policies + SSD notes + active RAM would cost
   const catalogBaseline = [...index.skills, ...index.agents].reduce((s, e) => s + (e.tokens?.body ?? 0) + (e.tokens?.description ?? 0), 0);
-  const ssdBaseline = ssdNotes.reduce((s, n) => s + estimateTokens(n.body.length + n.title.length), 0);
+  const ssdBaseline = ssdNotes.reduce((s, n) => s + (n.estimatedTokens ?? estimateTokens((n.bodyChars ?? 0) + n.title.length)), 0);
   const ramBaseline = ramSessions.reduce((s, x) => s + x.estimatedTokens, 0);
   const romBaseline = rom.policyFiles.reduce((s, f) => s + f.estimatedTokens, 0);
   const estimatedBaselineTokens = catalogBaseline + ssdBaseline + ramBaseline + romBaseline;
@@ -334,10 +335,10 @@ export function buildContextPlan(
     });
   }
 
-  // SSD persistent memory hits (skipped when memory is off or small tasks)
+  // SSD persistent memory hits ranked strictly from lightweight metadata index (zero full Markdown reads here)
   let ssdMatched = [];
   if (routing.memory !== 'off' && ssdNotes.length) {
-    ssdMatched = searchMemory(ssdNotes, qText, { project: project || undefined, limit: policy.maxMemories });
+    ssdMatched = searchMemoryIndex(ssdNotes, qText, { project: project || undefined, limit: policy.maxMemories });
     for (const hit of ssdMatched) {
       const vp = `/memory/ssd/${hit.file.replace(new RegExp(`^${MEMORY_DIR}/`), '')}`;
       addCandidate({
@@ -353,8 +354,7 @@ export function buildContextPlan(
         score: hit.score || 1,
         mandatory: false,
         reason: `SSD ${hit.type} note`,
-        precomputedExcerpt: hit.excerpt,
-        fullTokensEstimate: estimateTokens((hit.excerpt?.length ?? 0) * 3),
+        fullTokensEstimate: hit.estimatedTokens,
       });
     }
   }
@@ -408,6 +408,7 @@ export function buildContextPlan(
   let filesRead = 0;
   let skillCount = 0;
   let ssdIncluded = 0;
+  let ssdNotesRead = 0;
   let ramIncluded = 0;
 
   for (const c of ranked) {
@@ -433,43 +434,15 @@ export function buildContextPlan(
       continue;
     }
 
-    // SSD notes already have targeted excerpts from searchMemory — avoid extra disk read when full body isn't needed
-    if (c.kind === 'memory' && c.precomputedExcerpt && !policy.includeFullBody) {
-      const tk = estimateTokens(c.precomputedExcerpt.length);
-      if (!c.mandatory && usedTokens + tk > policy.maxTokens && selected.length > 0) {
-        deferred.push({ id: c.id, name: c.name, kind: c.kind, vpath: c.vpath, relPath: c.relPath, layer: c.layer, access: c.access, reasons: c.reasons, score: c.score, fullTokensEstimate: c.fullTokensEstimate, deferredReason: 'context budget reached' });
-        continue;
-      }
-      usedTokens += tk;
-      ssdIncluded++;
-      selected.push({
-        id: c.id,
-        name: c.name,
-        kind: c.kind,
-        vpath: c.vpath,
-        relPath: c.relPath,
-        layer: c.layer,
-        access: c.access,
-        mandatory: c.mandatory,
-        reasons: c.reasons,
-        score: c.score,
-        readFromDisk: false,
-        excerpted: true,
-        tokensEstimate: tk,
-        fullTokensEstimate: c.fullTokensEstimate,
-        excerpt: c.precomputedExcerpt,
-      });
-      continue;
-    }
-
-    // Perform safe read via VFS `cat`
+    // Perform safe selective read via VFS `cat` (only for candidates that survived metadata ranking & budget)
     let doc;
     try {
-      doc = cat(root, c.vpath, { actor });
+      doc = cat(root, c.vpath, { actor, agent });
     } catch {
       continue;
     }
     filesRead++;
+    if (c.kind === 'memory') ssdNotesRead++;
 
     const remainingChars = Math.max(200, Math.floor((policy.maxTokens - usedTokens) * 3.5));
     const useFull = policy.includeFullBody && doc.fullTokensEstimate <= Math.max(0, policy.maxTokens - usedTokens);
@@ -542,6 +515,9 @@ export function buildContextPlan(
       ssdCandidates: ssdNotes.length,
       ssdMatched: ssdMatched.length,
       ssdIncluded,
+      ssdNotesRead,
+      ssdIndexReused: memIndex.stats.reused,
+      ssdIndexParsed: memIndex.stats.parsed,
       ramCandidates,
       ramMatched: ramMatchedCount,
       ramIncluded,

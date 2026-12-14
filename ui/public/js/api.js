@@ -64,6 +64,8 @@ export const api = {
   // AI-Hub Lab
   labOverview: () => call('GET', '/api/lab/overview'),
   labMemory: () => call('GET', '/api/lab/memory'),
+  labRomBaseline: () => call('POST', '/api/lab/memory/rom/baseline', {}),
+  labRomLock: (locked, confirm = false) => call('POST', '/api/lab/memory/rom/lock', { locked, ...(confirm ? { confirm: true } : {}) }),
   labRamWrite: (body) => call('POST', '/api/lab/memory/ram/write', body),
   labRamCleanup: (body) => call('POST', '/api/lab/memory/ram/cleanup', body),
   labSsdAdd: (body) => call('POST', '/api/lab/memory/ssd/add', body),

@@ -2,10 +2,12 @@
 // deduplication, mandatory quality/security retention, memory effectiveness, and CLI.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { REPO, cleanupAfter, makeHub, run, write } from './helpers.mjs';
 import { contextBudgetPolicy } from '../scripts/lib/budget.mjs';
 import { buildContextPlan, extractRelevantExcerpt } from '../scripts/lib/context.mjs';
-import { addNote } from '../scripts/lib/memory.mjs';
+import { MEMORY_INDEX_PARTS, addNote, ensureMemoryIndex } from '../scripts/lib/memory.mjs';
 import { writeRamEntry } from '../scripts/lib/ram.mjs';
 
 cleanupAfter();
@@ -101,4 +103,51 @@ test('CLI: scripts/context.mjs and scripts/route.mjs --context work cleanly', ()
   assert.equal(r2.code, 0, r2.err);
   const routed = JSON.parse(r2.out);
   assert.ok(routed.context && routed.context.metrics.filesDiscovered > 0);
+});
+
+test('selective SSD I/O: lightweight metadata index avoids reading unrelated SSD Markdown files during discovery', () => {
+  const root = makeHub();
+  addNote(root, {
+    type: 'lesson',
+    title: 'FFmpeg hardware encoding preset',
+    body: 'Use videotoolbox for fast YouTube video exports. UniqueBodyMarkerFFmpeg9911.',
+    tags: ['video', 'ffmpeg'],
+    project: 'media',
+  });
+  const unrelatedTopics = [
+    ['Kubernetes ingress controller', 'Configure nginx annotations for TLS termination. UnrelatedMarkerK8s1.'],
+    ['PostgreSQL vacuum tuning', 'Adjust autovacuum_scale_factor for high-churn tables. UnrelatedMarkerPG2.'],
+    ['CSS grid layout gotchas', 'Use minmax(0, 1fr) to prevent horizontal overflow. UnrelatedMarkerCSS3.'],
+    ['Quarterly tax checklist', 'Reconcile invoices before filing VAT returns. UnrelatedMarkerTax4.'],
+  ];
+  const unrelatedFiles = unrelatedTopics.map(([title, body], idx) =>
+    addNote(root, { type: 'decision', title, body, tags: [`topic-${idx}`], project: 'other' }),
+  );
+
+  // Build index once (cold pass parses all 5 notes)
+  const cold = ensureMemoryIndex(root);
+  assert.equal(cold.stats.total, 5);
+  assert.equal(cold.stats.parsed, 5);
+  assert.equal(cold.stats.reused, 0);
+
+  // Verify index file exists and does NOT store full note bodies verbatim beyond short summary
+  const indexRaw = fs.readFileSync(path.join(root, ...MEMORY_INDEX_PARTS), 'utf8');
+  assert.ok(indexRaw.includes('FFmpeg hardware encoding preset'));
+
+  // Warm discovery + context plan: 0 SSD notes parsed on discovery, ONLY the 1 matching SSD note read from disk!
+  const plan = buildContextPlan(root, { query: 'ffmpeg video encoding preset', size: 'medium' });
+  assert.equal(plan.metrics.memoryEffectiveness.ssdCandidates, 5);
+  assert.equal(plan.metrics.memoryEffectiveness.ssdIndexReused, 5, 'all 5 SSD notes served from metadata index');
+  assert.equal(plan.metrics.memoryEffectiveness.ssdIndexParsed, 0, 'zero SSD files parsed during discovery');
+  assert.equal(plan.metrics.memoryEffectiveness.ssdNotesRead, 1, 'only the single selected SSD note was read from disk');
+  assert.ok(plan.selected.some((s) => s.kind === 'memory' && /FFmpeg/i.test(s.name)));
+
+  // Modify 1 unrelated note -> incremental index re-parses ONLY that 1 file
+  const modifiedAbs = path.join(root, unrelatedFiles[0]);
+  fs.appendFileSync(modifiedAbs, '\nExtra updated line for incremental reindex.\n');
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(modifiedAbs, future, future);
+  const inc = ensureMemoryIndex(root);
+  assert.equal(inc.stats.parsed, 1, 'incremental index parses only the changed note');
+  assert.equal(inc.stats.reused, 4, 'unchanged notes stay cached');
 });

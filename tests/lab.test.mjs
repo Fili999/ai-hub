@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { startServer } from '../ui/server.mjs';
-import { readRecentTranscriptActivity } from '../scripts/lib/monitor.mjs';
+import { inspectAgentMonitor, readRecentTranscriptActivity } from '../scripts/lib/monitor.mjs';
 import { cleanupAfter, makeHub, mktmp, run, write } from './helpers.mjs';
 
 cleanupAfter();
@@ -374,6 +374,78 @@ test('Lab Agent Monitor, Questions/Answers, Project Profiles API, CLI ram status
     assert.equal(recent.length, 1);
     assert.equal(recent[0].name, 'producer');
     assert.equal(JSON.stringify(recent).includes('SECRET CONVERSATION TEXT'), false, 'never exposes conversation text');
+
+    // 5. Multi-tool passive detection (Claude + Codex + OpenCode + Antigravity) & transparent coverage matrix
+    const codexDir = mktmp();
+    write(
+      codexDir,
+      '2026/12/14/rollout-1.jsonl',
+      JSON.stringify({
+        timestamp: '2026-12-14T11:00:00Z',
+        type: 'tool_call',
+        agent: 'producer',
+        prompt: 'DO NOT LEAK CODEX PROMPT',
+      }) + '\n',
+    );
+    const opencodeDir = mktmp();
+    write(
+      opencodeDir,
+      'session-1.json',
+      JSON.stringify({
+        updatedAt: '2026-12-14T12:00:00Z',
+        agent_name: 'producer',
+        content: 'DO NOT LEAK OPENCODE CONTENT',
+      }),
+    );
+    const agyDir = mktmp();
+    write(
+      agyDir,
+      'conv-1/.system_generated/logs/transcript.jsonl',
+      JSON.stringify({
+        timestamp: '2026-12-14T13:00:00Z',
+        call: { subagent_type: 'producer' },
+        text: 'DO NOT LEAK AGY TEXT',
+      }) + '\n',
+    );
+    const multi = inspectAgentMonitor(root, {
+      dirs: { claude: txDir, codex: codexDir, opencode: opencodeDir, antigravity: agyDir },
+    });
+    const sources = new Set(multi.recentActivity.map((e) => e.source));
+    assert.ok(sources.has('claude-transcript'), 'detects Claude Code');
+    assert.ok(sources.has('codex-session'), 'detects Codex');
+    assert.ok(sources.has('opencode-session'), 'detects OpenCode');
+    assert.ok(sources.has('antigravity-transcript'), 'detects Antigravity');
+    const serialized = JSON.stringify(multi);
+    assert.equal(serialized.includes('DO NOT LEAK'), false, 'never leaks prompt/content text from any provider');
+    assert.equal(multi.coverage.universal, false, 'honestly reports non-universal passive scope');
+    assert.equal(multi.coverage.activePush, true);
+    assert.equal(multi.coverage.providers.length, 4);
+
+    // 6. Lab API: ROM baseline/lock + private RAM session enforcement via ?agent=
+    write(root, 'AGENTS.md', '# Policy\n');
+    try {
+      const bRes = await api.post('/api/lab/memory/rom/baseline', {});
+      assert.equal(bRes.status, 200);
+      const lRes = await api.post('/api/lab/memory/rom/lock', { locked: true });
+      assert.equal(lRes.status, 200);
+      const uNoConfirm = await api.post('/api/lab/memory/rom/lock', { locked: false });
+      assert.equal(uNoConfirm.status, 400);
+      const uOk = await api.post('/api/lab/memory/rom/lock', { locked: false, confirm: true });
+      assert.equal(uOk.status, 200);
+    } finally {
+      await api.post('/api/lab/memory/rom/lock', { locked: false, confirm: true });
+    }
+    const privW = await api.post('/api/lab/memory/ram/write', {
+      sessionId: 'lab-priv',
+      file: 'secret.md',
+      content: 'Owner only.',
+      agent: 'producer',
+      visibility: 'private',
+    });
+    assert.equal(privW.status, 200);
+    assert.equal((await api.get('/api/lab/fs/cat?path=%2Fmemory%2Fram%2Flab-priv%2Fsecret.md&agent=other')).status, 403);
+    assert.equal((await api.get('/api/lab/fs/cat?path=%2Fmemory%2Fram%2Flab-priv%2Fsecret.md&agent=producer')).status, 200);
+    assert.equal((await api.get('/api/lab/fs/cat?path=%2Fmemory%2Fram%2Flab-priv%2Fsecret.md')).status, 200);
 
     // Delete project profile with confirm: true
     const pDel = await api.post('/api/lab/models/profile', { action: 'delete', id: 'proj-alpha', confirm: true });

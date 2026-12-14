@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { REPO, cleanupAfter, linkDir, makeHub, mktmp, run, write } from './helpers.mjs';
 import { RamError, appendRamEntry, cleanupRam, createRamSession, listRamSessions, readRamEntry, writeRamEntry } from '../scripts/lib/ram.mjs';
-import { inspectMemoryArchitecture, memoryArchitectureProblems } from '../scripts/lib/memory-manager.mjs';
+import { inspectMemoryArchitecture, lockRomFiles, memoryArchitectureProblems, recordRomBaseline, unlockRomFiles, verifyRomIntegrity } from '../scripts/lib/memory-manager.mjs';
 import { PermissionError } from '../scripts/lib/permissions.mjs';
 import { append as vfsAppend, cat as vfsCat, write as vfsWrite } from '../scripts/lib/vfs.mjs';
 import { writeSettings } from '../scripts/lib/settings.mjs';
@@ -145,4 +145,56 @@ test('memoryArchitectureProblems: flags symlinked RAM directory', () => {
   linkDir(outside, path.join(root, '.tmp', 'ram'));
   const probs = memoryArchitectureProblems(root);
   assert.ok(probs.some((p) => p.level === 'error' && /RAM/i.test(p.message)));
+});
+
+test('ROM hardening: SHA-256 baseline detects out-of-band tampering, OS read-only lock blocks direct writes, and unlock requires confirm', () => {
+  const root = makeHub();
+  write(root, 'AGENTS.md', '# Original ROM Policy\nDo not modify.\n');
+  write(root, 'docs/security.md', '# Security Policy\nStrict.\n');
+
+  try {
+    // 1. Record SHA-256 baseline -> clean verification
+    const base = recordRomBaseline(root);
+    assert.ok(base.count >= 2);
+    const okCheck = verifyRomIntegrity(root);
+    assert.equal(okCheck.baselineRecorded, true);
+    assert.equal(okCheck.ok, true);
+    assert.equal(okCheck.tampered.length, 0);
+
+    // 2. Simulate an AI tool bypassing VFS and directly modifying AGENTS.md on disk
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), '# Tampered outside VFS!\n');
+    const tampered = verifyRomIntegrity(root);
+    assert.equal(tampered.ok, false);
+    assert.equal(tampered.tampered.length, 1);
+    assert.equal(tampered.tampered[0].relPath, 'AGENTS.md');
+    const probs = memoryArchitectureProblems(root);
+    assert.ok(probs.some((p) => p.level === 'error' && /AGENTS\.md/.test(p.message)), 'doctor catches out-of-band ROM edit');
+
+    // 3. Opt-in OS read-only lock (0o444) re-records baseline and blocks direct writes on non-root accounts
+    const locked = lockRomFiles(root);
+    assert.ok(locked.locked.includes('AGENTS.md'));
+    const lockedStatus = verifyRomIntegrity(root);
+    assert.equal(lockedStatus.ok, true);
+    assert.equal(lockedStatus.osLocked, true);
+    assert.equal(lockedStatus.osLockedCount, lockedStatus.osTotalCount);
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      assert.throws(() => fs.writeFileSync(path.join(root, 'AGENTS.md'), 'bypass attempt'), /EACCES|EPERM/);
+    }
+
+    // 4. Unlocking requires explicit confirmation
+    assert.throws(() => unlockRomFiles(root, { confirm: false }), /confirm/i);
+    assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 0);
+    assert.notEqual(run('memory.mjs', ['rom', 'unlock'], { root }).code, 0);
+    assert.equal(run('memory.mjs', ['rom', 'unlock', '--confirm', '--json'], { root }).code, 0);
+
+    const unlockedStatus = verifyRomIntegrity(root);
+    assert.equal(unlockedStatus.osLocked, false);
+  } finally {
+    // Always restore writable mode so Windows/POSIX temp cleanup never hits EPERM
+    try {
+      unlockRomFiles(root, { confirm: true });
+    } catch {
+      /* ignore */
+    }
+  }
 });
