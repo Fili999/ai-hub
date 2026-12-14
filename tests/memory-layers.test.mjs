@@ -707,3 +707,126 @@ test('ROM rollback & strict baseline checks (P1, P2, P3): restores baseline mode
     assert.equal(isReadOnly(agents3), false);
   }
 });
+
+test('recordRomBaseline is autonomously transactional on write failure and re-lock failure', () => {
+  const isReadOnly = (p) => (fs.lstatSync(p).mode & 0o222) === 0;
+
+  // 1. Existing locked (0444) baseline: writeFile fails -> baseline stays 0444 with original content
+  const root = makeHub();
+  write(root, 'AGENTS.md', '# Policy v1\n');
+  write(root, 'workflows/w.md', '# Workflow v1\n');
+  const agentsAbs = path.join(root, 'AGENTS.md');
+  const baseAbs = path.join(root, ...ROM_BASELINE_PARTS);
+
+  try {
+    lockRomFiles(root);
+    assert.equal(isReadOnly(baseAbs), true, 'baseline starts locked 0444');
+    const origContent = fs.readFileSync(baseAbs, 'utf8');
+
+    // Direct recordRomBaseline() write failure after unlocking baseline to 0644
+    let writeErr = null;
+    try {
+      recordRomBaseline(root, {
+        hooks: {
+          writeFile() {
+            throw new Error('Simulated disk full ENOSPC');
+          },
+        },
+      });
+    } catch (e) {
+      writeErr = e;
+    }
+    assert.ok(writeErr && /Simulated disk full ENOSPC/.test(writeErr.message));
+    assert.equal(writeErr.partial, undefined, 'rollback succeeded so err.partial is unset');
+    assert.equal(fs.readFileSync(baseAbs, 'utf8'), origContent, 'original baseline content preserved');
+    assert.equal(isReadOnly(baseAbs), true, 'baseline mode restored to 0444 after writeFile failure');
+
+    // 2. Same scenario through lockRomFiles(): baseline write fails before any policy chmod
+    fs.chmodSync(agentsAbs, 0o644);
+    fs.writeFileSync(agentsAbs, '# Policy v2\n');
+    assert.throws(
+      () =>
+        lockRomFiles(root, {
+          recordBaseline: true,
+          hooks: {
+            writeFile() {
+              throw new Error('Simulated lockRomFiles write failure');
+            },
+          },
+        }),
+      /Simulated lockRomFiles write failure/,
+    );
+    assert.equal(isReadOnly(agentsAbs), false, 'AGENTS.md remains writable');
+    assert.equal(fs.readFileSync(baseAbs, 'utf8'), origContent, 'original baseline content intact');
+    assert.equal(isReadOnly(baseAbs), true, 'baseline mode restored to 0444 when recordRomBaseline fails inside lockRomFiles');
+
+    // 3. Write succeeds (changing on-disk content), then final re-lock chmod(0444) fails -> content AND 0444 restored
+    let failFirstRelock = true;
+    assert.throws(
+      () =>
+        recordRomBaseline(root, {
+          hooks: {
+            chmod(p, mode) {
+              if (mode === 0o444 && failFirstRelock) {
+                failFirstRelock = false;
+                throw new Error('Simulated relock EPERM');
+              }
+              fs.chmodSync(p, mode);
+            },
+          },
+        }),
+      /Simulated relock EPERM/,
+    );
+    assert.equal(fs.readFileSync(baseAbs, 'utf8'), origContent, 'new baseline content rolled back after relock failure');
+    assert.equal(isReadOnly(baseAbs), true, 'baseline mode restored to 0444 after relock failure');
+
+    // 4. Write fails AND rollback chmod also fails -> err.partial reports applied + rollbackFailed
+    let partialErr = null;
+    try {
+      recordRomBaseline(root, {
+        hooks: {
+          writeFile() {
+            throw new Error('Simulated write boom');
+          },
+          chmod(p, mode) {
+            if (mode === 0o444) throw new Error('Simulated rollback chmod EPERM');
+            fs.chmodSync(p, mode);
+          },
+        },
+      });
+    } catch (e) {
+      partialErr = e;
+    } finally {
+      fs.chmodSync(baseAbs, 0o444);
+    }
+    assert.ok(partialErr?.partial, 'err.partial set when baseline rollback fails');
+    assert.deepEqual(partialErr.partial.applied, [ROM_BASELINE_PARTS.join('/')]);
+    assert.ok(partialErr.partial.rollbackFailed.some((x) => x.relPath === ROM_BASELINE_PARTS.join('/')));
+    assert.match(formatRomPartialError(partialErr).join('\n'), /Simulated rollback chmod EPERM/);
+  } finally {
+    try {
+      unlockRomFiles(root, { confirm: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 5. No pre-existing baseline: write succeeds with lockBaseline=true, final chmod(0444) fails -> orphan file removed
+  const rootFresh = makeHub();
+  write(rootFresh, 'AGENTS.md', '# Fresh\n');
+  const freshBase = path.join(rootFresh, ...ROM_BASELINE_PARTS);
+  assert.equal(fs.existsSync(freshBase), false);
+  assert.throws(
+    () =>
+      recordRomBaseline(rootFresh, {
+        lockBaseline: true,
+        hooks: {
+          chmod(_p, mode) {
+            if (mode === 0o444) throw new Error('Simulated fresh lock EPERM');
+          },
+        },
+      }),
+    /Simulated fresh lock EPERM/,
+  );
+  assert.equal(fs.existsSync(freshBase), false, 'newly created baseline removed when initial lock fails');
+});
