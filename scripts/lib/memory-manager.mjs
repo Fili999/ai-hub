@@ -25,6 +25,7 @@ export const ROM_BASELINE_VERSION = 2;
 export const ROM_MAX_HASH_BYTES = 1024 * 1024;
 export const ROM_MAX_DIR_DEPTH = 6;
 export const ROM_MAX_ENTRIES = 2000;
+const ROM_BASELINE_MAX_BYTES = 512 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 /** Clamps caller-supplied maxEntries strictly to [1, ROM_MAX_ENTRIES] so Infinity/huge values cannot bypass the global cap. */
@@ -270,13 +271,95 @@ function inspectBaselineTarget(root, t) {
 }
 
 /**
+ * Captures pre-mutation state (existence, raw bytes, OS mode) of `.cache/rom-baseline.json`.
+ * Strict: returns `{ exists: false }` ONLY on ENOENT; throws on symlinks, non-files, or unreadable/oversized baseline.
+ */
+function captureBaselineSnapshot(root, t, { readContent = true } = {}) {
+  const info = inspectBaselineTarget(root, t);
+  if (!info) return { exists: false, absPath: null, prevMode: null, wasLocked: false, content: null };
+  let content = null;
+  if (readContent) {
+    content = readFileSafe(root, [...ROM_BASELINE_PARTS], {
+      maxBytes: ROM_BASELINE_MAX_BYTES,
+      truncate: false,
+      encoding: null,
+      t,
+    }).content;
+  }
+  return {
+    exists: true,
+    absPath: info.path,
+    prevMode: info.stat.mode & 0o777,
+    wasLocked: isOsReadOnly(info.stat),
+    content,
+  };
+}
+
+/**
+ * Restores `.cache/rom-baseline.json` to a previously captured snapshot (exact raw content + OS mode,
+ * or removes a newly created baseline if it did not exist beforehand).
+ * Avoids redundant writes if on-disk content already matches the original snapshot.
+ */
+function restoreBaselineSnapshot(
+  root,
+  t,
+  snapshot,
+  { chmodFn = fs.chmodSync, writeFileFn = writeFileSafe, forceModeRestore = false } = {},
+) {
+  const baseRel = ROM_BASELINE_PARTS.join('/');
+  const current = inspectBaselineTarget(root, t);
+  if (snapshot.exists) {
+    let needsContentRestore = !current;
+    if (current && snapshot.content !== null) {
+      try {
+        const curBuf = readFileSafe(root, [...ROM_BASELINE_PARTS], {
+          maxBytes: ROM_BASELINE_MAX_BYTES,
+          truncate: false,
+          encoding: null,
+          t,
+        }).content;
+        needsContentRestore = !curBuf.equals(snapshot.content);
+      } catch {
+        needsContentRestore = true;
+      }
+    }
+    if (needsContentRestore) {
+      if (current && isOsReadOnly(current.stat)) chmodFn(current.path, 0o644, baseRel);
+      writeFileFn(root, [...ROM_BASELINE_PARTS], snapshot.content, {
+        overwrite: true,
+        maxBytes: ROM_BASELINE_MAX_BYTES,
+        rollback: true,
+        t,
+      });
+    }
+    const restored = inspectBaselineTarget(root, t);
+    if (restored && (needsContentRestore || forceModeRestore || (restored.stat.mode & 0o777) !== snapshot.prevMode)) {
+      chmodFn(restored.path, snapshot.prevMode, baseRel);
+    }
+  } else if (current) {
+    if (isOsReadOnly(current.stat)) chmodFn(current.path, 0o644, baseRel);
+    fs.rmSync(current.path, { force: true });
+  }
+}
+
+/**
  * Records a local SHA-256 baseline for all locked ROM files (policies, workflows/, templates/)
  * in `.cache/rom-baseline.json` (outside `.tmp/` scratch space) with a mandatory self-integrity digest.
- * Fail-closed: refuses to record a partial baseline if any locked ROM file is unreadable, oversized, or unsafe,
- * and never ignores symlinked/invalid baseline paths.
+ * Fail-closed & transactional:
+ *  - Refuses to record a partial baseline if any locked ROM file is unreadable, oversized, or unsafe.
+ *  - Never ignores symlinked/invalid baseline paths.
+ *  - Snapshots any existing baseline (content + OS mode) before unlocking/writing and restores it
+ *    automatically if writing or re-locking fails (attaching `err.partial` if rollback itself fails).
  */
-export function recordRomBaseline(root, { now = new Date(), lockBaseline = null, maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES } = {}) {
+export function recordRomBaseline(
+  root,
+  { now = new Date(), lockBaseline = null, maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES, hooks = {} } = {},
+) {
   const t = tFor(root);
+  const chmodFn = hooks.chmod ?? fs.chmodSync;
+  const writeFileFn = hooks.writeFile ?? writeFileSafe;
+  const baseRel = ROM_BASELINE_PARTS.join('/');
+
   const { entries: hashed, unverifiable } = hashRomPolicies(root, t, { maxBytes, maxEntries });
   if (unverifiable.length > 0) {
     throw new Error(t('rom.baselineRefusedUnverifiable', { files: unverifiable.map((u) => `${u.relPath} (${u.reason})`).join(', ') }));
@@ -285,20 +368,45 @@ export function recordRomBaseline(root, { now = new Date(), lockBaseline = null,
   const base = { version: ROM_BASELINE_VERSION, recordedAt: now.toISOString(), files };
   const doc = { ...base, manifestSha256: canonicalBaselineHash(base) };
 
-  // Inspect existing baseline strictly (throws on symlink/non-file; returns null ONLY if absent).
-  const existing = inspectBaselineTarget(root, t);
-  let wasLocked = false;
-  if (existing && isOsReadOnly(existing.stat)) {
-    wasLocked = true;
-    fs.chmodSync(existing.path, 0o644);
+  // Inspect & snapshot existing baseline strictly BEFORE any permission or file mutation.
+  const snapshot = captureBaselineSnapshot(root, t, { readContent: true });
+  const shouldLock = lockBaseline === null ? snapshot.wasLocked : Boolean(lockBaseline);
+
+  let unlockedBeforeWrite = false;
+  let writeAttempted = false;
+  try {
+    if (snapshot.exists && snapshot.wasLocked) {
+      chmodFn(snapshot.absPath, 0o644, baseRel);
+      unlockedBeforeWrite = true;
+    }
+    writeAttempted = true;
+    writeFileFn(root, [...ROM_BASELINE_PARTS], JSON.stringify(doc, null, 2) + '\n', {
+      overwrite: true,
+      maxBytes: ROM_BASELINE_MAX_BYTES,
+      t,
+    });
+    if (shouldLock) {
+      const written = inspectBaselineTarget(root, t);
+      if (written) chmodFn(written.path, 0o444, baseRel);
+    }
+  } catch (err) {
+    if (unlockedBeforeWrite || writeAttempted) {
+      try {
+        restoreBaselineSnapshot(root, t, snapshot, {
+          chmodFn,
+          writeFileFn,
+          forceModeRestore: unlockedBeforeWrite,
+        });
+      } catch (rbErr) {
+        err.partial = {
+          applied: [baseRel],
+          rollbackFailed: [{ relPath: baseRel, message: rbErr.message }],
+        };
+      }
+    }
+    throw err;
   }
 
-  writeFileSafe(root, [...ROM_BASELINE_PARTS], JSON.stringify(doc, null, 2) + '\n', { overwrite: true, maxBytes: 512 * 1024, t });
-  const shouldLock = lockBaseline === null ? wasLocked : Boolean(lockBaseline);
-  if (shouldLock) {
-    const written = inspectBaselineTarget(root, t);
-    if (written) fs.chmodSync(written.path, 0o444);
-  }
   return { recordedAt: doc.recordedAt, count: hashed.length, files, baselineLocked: shouldLock };
 }
 
@@ -482,22 +590,10 @@ export function lockRomFiles(
   const effectiveMaxEntries = clampRomMaxEntries(maxEntries);
   const effectiveMaxBytes = clampRomMaxBytes(maxBytes);
   const chmodFn = hooks.chmod ?? fs.chmodSync;
+  const writeFileFn = hooks.writeFile ?? writeFileSafe;
 
   // Preflight 1: validate baseline target strictly (throws on symlink/non-file; null ONLY when absent)
-  const baselineBeforeInfo = inspectBaselineTarget(root, t);
-  let baselineSnapshot = { exists: false, absPath: null, prevMode: null, content: null };
-  if (baselineBeforeInfo) {
-    let prevContent = null;
-    if (recordBaseline) {
-      prevContent = readFileSafe(root, [...ROM_BASELINE_PARTS], { maxBytes: 512 * 1024, truncate: false, t }).content;
-    }
-    baselineSnapshot = {
-      exists: true,
-      absPath: baselineBeforeInfo.path,
-      prevMode: baselineBeforeInfo.stat.mode & 0o777,
-      content: prevContent,
-    };
-  }
+  const baselineSnapshot = captureBaselineSnapshot(root, t, { readContent: recordBaseline });
 
   // Preflight 2: refuse before changing ANY file permission if scan is incomplete or any file is unverifiable
   const preflight = recordBaseline
@@ -515,11 +611,18 @@ export function lockRomFiles(
     targets.push({ rel, absPath: info.path, prevMode: info.stat.mode & 0o777 });
   }
 
-  // Record baseline before locking files if requested; preserve original snapshot for rollback
+  // Record baseline before locking files if requested; recordRomBaseline handles its own transactional rollback
+  // if writing fails, while baselineSnapshot allows lockRomFiles to roll it back if a later chmod fails.
   let baseline = null;
   let baselineModified = false;
   if (recordBaseline) {
-    baseline = recordRomBaseline(root, { now, lockBaseline: false, maxBytes: effectiveMaxBytes, maxEntries: effectiveMaxEntries });
+    baseline = recordRomBaseline(root, {
+      now,
+      lockBaseline: false,
+      maxBytes: effectiveMaxBytes,
+      maxEntries: effectiveMaxEntries,
+      hooks: { chmod: chmodFn, writeFile: writeFileFn },
+    });
     baselineModified = true;
   }
 
@@ -538,16 +641,7 @@ export function lockRomFiles(
     if (!baselineModified) return;
     const baseRel = ROM_BASELINE_PARTS.join('/');
     try {
-      const current = inspectBaselineTarget(root, t);
-      if (baselineSnapshot.exists) {
-        if (current && isOsReadOnly(current.stat)) chmodFn(current.path, 0o644, baseRel);
-        writeFileSafe(root, [...ROM_BASELINE_PARTS], baselineSnapshot.content, { overwrite: true, maxBytes: 512 * 1024, t });
-        const restored = inspectBaselineTarget(root, t);
-        if (restored) chmodFn(restored.path, baselineSnapshot.prevMode, baseRel);
-      } else if (current) {
-        if (isOsReadOnly(current.stat)) chmodFn(current.path, 0o644, baseRel);
-        fs.rmSync(current.path, { force: true });
-      }
+      restoreBaselineSnapshot(root, t, baselineSnapshot, { chmodFn, writeFileFn, forceModeRestore: true });
     } catch (rbErr) {
       rollbackFailed.push({ relPath: baseRel, message: rbErr.message });
     }

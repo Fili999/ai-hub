@@ -680,7 +680,10 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
           tick({ skipAutoSync: true });
           return { ok: true, ...result };
         } catch (e) {
-          throw new HubError(e.message, 400);
+          const detail = e?.partial
+            ? ` Partial operation (manual recovery may be required): applied=[${(e.partial.applied ?? []).join(', ')}], rollbackFailed=[${(e.partial.rollbackFailed ?? []).map((x) => x.relPath).join(', ')}].`
+            : '';
+          throw new HubError(`${e.message}${detail}`, 400);
         }
       });
     },
