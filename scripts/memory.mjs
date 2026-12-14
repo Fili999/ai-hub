@@ -76,7 +76,7 @@ if (cmd === 'rom') {
           summaryLine,
         ].join('\n'),
       );
-      process.exit(res.status === 'verified' || res.status === 'no-baseline' ? 0 : 1);
+      process.exit(res.status === 'verified' ? 0 : 1);
     } else if (sub === 'baseline') {
       const res = recordRomBaseline(HUB_ROOT);
       out({ ok: true, ...res }, `✔ ROM SHA-256 baseline recorded for ${res.count} policy files.`);

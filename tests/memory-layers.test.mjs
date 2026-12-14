@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { REPO, cleanupAfter, linkDir, linkFile, makeHub, mktmp, run, write } from './helpers.mjs';
 import {
@@ -177,11 +178,12 @@ test('ROM hardening: workflows/templates in SHA-256 baseline, untracked files ma
   write(root, 'templates/skill/SKILL.md', '---\nname: tpl\ndescription: Template\n---\n');
 
   try {
-    // 0. Before baseline -> no-baseline (verified=false)
+    // 0. Before baseline -> no-baseline (verified=false) AND CLI verify exits 1 (unverified != pass)
     const pre = verifyRomIntegrity(root);
     assert.equal(pre.status, 'no-baseline');
     assert.equal(pre.verified, false);
     assert.equal(pre.baselinePath, '.cache/rom-baseline.json');
+    assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1, 'no-baseline must exit 1');
 
     // 1. Record SHA-256 baseline -> includes policies, workflows/ and templates/
     const base = recordRomBaseline(root);
@@ -476,5 +478,46 @@ test('ROM unverifiable files (P3): oversized, unreadable, or symlinked ROM files
     } finally {
       fs.chmodSync(unreadPath, 0o644);
     }
+  }
+
+  // 4. Directory exceeding ROM_MAX_DIR_DEPTH -> status=incomplete, listed in unverifiable (max-depth), never silently skipped
+  const deepRel = 'workflows/d1/d2/d3/d4/d5/d6/d7/deep.md';
+  write(root, deepRel, '# Too deep\n');
+  try {
+    const rDeep = verifyRomIntegrity(root);
+    assert.equal(rDeep.status, 'incomplete');
+    assert.equal(rDeep.verified, false);
+    assert.ok(rDeep.unverifiable.some((u) => u.reason === 'max-depth' && u.relPath.startsWith('workflows/d1/')));
+    assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1);
+  } finally {
+    fs.rmSync(path.join(root, 'workflows', 'd1'), { recursive: true, force: true });
+  }
+});
+
+test('ROM special non-regular file (socket) is flagged unverifiable and marks integrity incomplete', async () => {
+  if (process.platform === 'win32') return; // UNIX domain sockets as filesystem nodes are POSIX-only
+  const root = makeHub();
+  write(root, 'AGENTS.md', '# Policy\n');
+  write(root, 'workflows/ok.md', '# Workflow\n');
+  recordRomBaseline(root);
+  assert.equal(verifyRomIntegrity(root).status, 'verified');
+
+  const sockPath = path.join(root, 'workflows', 's.sock');
+  if (Buffer.byteLength(sockPath, 'utf8') >= 100) return; // POSIX sun_path limit guard
+
+  const srv = net.createServer();
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(sockPath, resolve);
+  });
+  try {
+    const rSock = verifyRomIntegrity(root);
+    assert.equal(rSock.status, 'incomplete');
+    assert.equal(rSock.verified, false);
+    assert.ok(rSock.unverifiable.some((u) => u.relPath === 'workflows/s.sock' && u.reason === 'special-file'));
+    assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1);
+  } finally {
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(sockPath, { force: true });
   }
 });
