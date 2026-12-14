@@ -1972,6 +1972,7 @@
   "rom.baselineRefusedUnverifiable": "Cannot record ROM baseline while unverifiable ROM file(s) exist: {files}.",
   "rom.lockRefusedUnverifiable": "Cannot lock ROM files while scan is incomplete or unverifiable ROM entries exist (no files were modified): {files}.",
   "rom.unlockRefusedUnverifiable": "Cannot unlock ROM files while scan is incomplete or unverifiable ROM entries exist (no files were modified): {files}.",
+  "rom.partialRecoveryHint": "Warning: rollback could not restore every file; some ROM permissions may remain modified and require manual recovery.",
   "rom.baselineCorrupt": "ROM integrity baseline \"{file}\" is unreadable, malformed, missing its checksum, or failed verification.",
   "rom.unlockConfirmNeeded": "Explicit confirmation (--confirm) is required to unlock OS read-only ROM files.",
   "permissions.ramPrivate": "Access denied: RAM session \"{session}\" is private to its owning agent and allowlisted peers.",

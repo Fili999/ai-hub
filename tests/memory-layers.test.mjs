@@ -22,6 +22,7 @@ import {
   ROM_BASELINE_PARTS,
   ROM_MAX_ENTRIES,
   ROM_MAX_HASH_BYTES,
+  formatRomPartialError,
   inspectMemoryArchitecture,
   lockRomFiles,
   memoryArchitectureProblems,
@@ -587,4 +588,122 @@ test('ROM max-entries limit: directory exceeding ROM_MAX_ENTRIES stops streaming
   const cli = run('memory.mjs', ['rom', 'verify', '--json'], { root });
   assert.equal(cli.code, 1);
   assert.equal(JSON.parse(cli.out).status, 'incomplete');
+});
+
+test('ROM rollback & strict baseline checks (P1, P2, P3): restores baseline mode/content/absence, rejects symlink/dir baseline, and formats err.partial', () => {
+  const isReadOnly = (p) => (fs.lstatSync(p).mode & 0o222) === 0;
+
+  // P1a: Existing locked (0444) baseline must be restored (both content AND 0444 mode) if lockRomFiles fails mid-chmod
+  const root1 = makeHub();
+  write(root1, 'AGENTS.md', '# Policy v1\n');
+  write(root1, 'workflows/a.md', '# Workflow A\n');
+  const agents1 = path.join(root1, 'AGENTS.md');
+  const base1 = path.join(root1, ...ROM_BASELINE_PARTS);
+  try {
+    lockRomFiles(root1);
+    assert.equal(isReadOnly(base1), true, 'baseline starts locked 0444');
+    const origBaseContent = fs.readFileSync(base1, 'utf8');
+
+    // Make AGENTS.md writable and edit it while baseline stays locked 0444
+    fs.chmodSync(agents1, 0o644);
+    fs.writeFileSync(agents1, '# Policy v2\n');
+
+    // Fail mid-lock when attempting to chmod workflows/a.md
+    assert.throws(
+      () =>
+        lockRomFiles(root1, {
+          recordBaseline: true,
+          hooks: {
+            chmod(p, mode, rel) {
+              if (rel === 'workflows/a.md' && mode === 0o444) throw new Error('Simulated mid-lock chmod EPERM');
+              fs.chmodSync(p, mode);
+            },
+          },
+        }),
+      /Simulated mid-lock chmod EPERM/,
+    );
+    assert.equal(isReadOnly(agents1), false, 'AGENTS.md rolled back to writable');
+    assert.equal(fs.readFileSync(base1, 'utf8'), origBaseContent, 'baseline content rolled back to original');
+    assert.equal(isReadOnly(base1), true, 'baseline mode rolled back to 0444');
+  } finally {
+    try {
+      unlockRomFiles(root1, { confirm: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // P1b: When no baseline existed beforehand, rollback removes the newly written baseline too
+  const root2 = makeHub();
+  write(root2, 'AGENTS.md', '# Fresh\n');
+  write(root2, 'workflows/b.md', '# B\n');
+  const base2 = path.join(root2, ...ROM_BASELINE_PARTS);
+  assert.equal(fs.existsSync(base2), false);
+  assert.throws(
+    () =>
+      lockRomFiles(root2, {
+        recordBaseline: true,
+        hooks: {
+          chmod(p, mode, rel) {
+            if (rel === 'workflows/b.md' && mode === 0o444) throw new Error('Simulated fail');
+            fs.chmodSync(p, mode);
+          },
+        },
+      }),
+    /Simulated fail/,
+  );
+  assert.equal(fs.existsSync(base2), false, 'newly created baseline removed on rollback');
+  assert.equal(isReadOnly(path.join(root2, 'AGENTS.md')), false);
+
+  // P3: If rollback itself fails, err.partial captures applied + rollbackFailed and formatRomPartialError reports both clearly
+  let partialErr = null;
+  try {
+    lockRomFiles(root2, {
+      recordBaseline: false,
+      hooks: {
+        chmod(p, mode, rel) {
+          if (rel === 'workflows/b.md' && mode === 0o444) throw new Error('Mid-lock boom');
+          if (rel === 'AGENTS.md' && mode !== 0o444) throw new Error('Rollback EPERM');
+          fs.chmodSync(p, mode);
+        },
+      },
+    });
+  } catch (e) {
+    partialErr = e;
+  } finally {
+    fs.chmodSync(path.join(root2, 'AGENTS.md'), 0o644);
+  }
+  assert.ok(partialErr?.partial, 'err.partial attached when rollback fails');
+  assert.deepEqual(partialErr.partial.applied, ['AGENTS.md']);
+  assert.ok(partialErr.partial.rollbackFailed.some((x) => x.relPath === 'AGENTS.md'));
+  const formatted = formatRomPartialError(partialErr).join('\n');
+  assert.match(formatted, /manual recovery/i);
+  assert.match(formatted, /AGENTS\.md/);
+  assert.match(formatted, /Rollback EPERM/);
+
+  // P2: Non-ENOENT baseline errors (symlink OR directory at .cache/rom-baseline.json) MUST abort lock/unlock/baseline without modifying files
+  const root3 = makeHub();
+  write(root3, 'AGENTS.md', '# Policy\n');
+  const agents3 = path.join(root3, 'AGENTS.md');
+  const base3 = path.join(root3, ...ROM_BASELINE_PARTS);
+  fs.mkdirSync(base3, { recursive: true }); // directory where baseline file should be!
+  assert.throws(() => recordRomBaseline(root3));
+  assert.throws(() => lockRomFiles(root3, { recordBaseline: false }));
+  assert.throws(() => lockRomFiles(root3, { recordBaseline: true }));
+  assert.throws(() => unlockRomFiles(root3, { confirm: true }));
+  assert.equal(isReadOnly(agents3), false, 'AGENTS.md untouched when baseline path is a directory');
+  fs.rmSync(base3, { recursive: true, force: true });
+
+  const outside = mktmp();
+  write(outside, 'fake-baseline.json', '{}');
+  if (linkFile(path.join(outside, 'fake-baseline.json'), base3)) {
+    assert.throws(() => recordRomBaseline(root3));
+    assert.throws(() => lockRomFiles(root3, { recordBaseline: false }));
+    assert.throws(() => lockRomFiles(root3, { recordBaseline: true }));
+    assert.throws(() => unlockRomFiles(root3, { confirm: true }));
+    assert.equal(isReadOnly(agents3), false, 'AGENTS.md untouched when baseline is a symlink');
+    assert.equal(run('memory.mjs', ['rom', 'lock'], { root: root3 }).code, 2);
+    assert.equal(run('memory.mjs', ['rom', 'unlock', '--confirm'], { root: root3 }).code, 2);
+    assert.equal(isReadOnly(agents3), false);
+  }
 });
