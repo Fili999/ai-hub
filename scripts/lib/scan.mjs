@@ -15,7 +15,7 @@ const ORIGINS = ['own', 'external'];
 export const INDEX_FILE = 'index/skillindex.json';
 // Index format version: included in fingerprint, so an index written by an older version
 // of the code regenerates automatically (even if skill and agent files haven't changed).
-const INDEX_FORMAT = 6;
+const INDEX_FORMAT = 7;
 
 // ---------- file discovery ----------
 
@@ -238,6 +238,13 @@ function buildEntry({ root, config, registry, lock, kind, origin, name, data, ab
     capabilities: mergeUnique(parseCapabilities(data.capabilities), parseCapabilities(ov.capabilities)),
     model: data.model ? String(data.model) : null,
     effort: data.effort ? String(data.effort) : null,
+    modelTier: data['model-tier'] ? String(data['model-tier']) : null,
+    effortTier: data['effort-tier'] ? String(data['effort-tier']) : null,
+    toolModels: Object.fromEntries(
+      ['codex-model', 'codex-effort', 'antigravity-model', 'gemini-model', 'opencode-model', 'opencode-effort']
+        .filter((k) => data[k] !== undefined && data[k] !== null && String(data[k]).trim() !== '')
+        .map((k) => [k, String(data[k]).trim()]),
+    ),
     declaredSkills: kind === 'agent' ? toList(data.skills) : [],
     requires: {
       commands: mergeUnique(toList(data['requires-commands']), toList(ov.requiresCommands)),

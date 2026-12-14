@@ -4,6 +4,7 @@
 import path from 'node:path';
 import { readJson, writeJson } from './util.mjs';
 import { hubLanguage, translator } from './i18n.mjs';
+import { modelConfigProblems } from './model-config.mjs';
 
 export const SETTINGS_FILE = 'settings.json';
 
@@ -18,6 +19,7 @@ export const SECTIONS = [
   { id: 'interface', label: 'Interface' },
   { id: 'updates', label: 'Updates' },
   { id: 'sync', label: 'Multi-computer sync' },
+  { id: 'models', label: 'Model assignment' },
 ];
 
 const LEGACY_GEMINI = 'providers.gemini'; // old name of providers.antigravity: still read, never written
@@ -50,6 +52,15 @@ export const SCHEMA = {
     default: false,
     label: 'OpenCode (local models: Ollama, LM Studio…)',
     help: 'Skills in ~/.agents/skills, agents in ~/.config/opencode/agents, instructions in ~/.config/opencode/AGENTS.md. Pick your local model in providers.json or in the Create tab.',
+  },
+  'providers.autoSync': {
+    section: 'providers',
+    type: 'boolean',
+    default: true,
+    label: 'Automatically sync changes to linked AI tools',
+    help:
+      'After your first manual sync, automatically updates every enabled AI tool whenever you change model assignments, create or install skills/agents, or edit files while the interface is open. ' +
+      'Manual sync remains available at any time.',
   },
   'dependencies.claudeMayInstall': {
     section: 'dependencies',
@@ -128,6 +139,18 @@ export const SCHEMA = {
       'At every level, criteria, tests, quality gate, source verification, and security checks remain mandatory. ' +
       'Claude reads this via "npm run route" (scripts/lib/budget.mjs).',
   },
+  'tokens.contextBudget': {
+    section: 'tokens',
+    type: 'enum',
+    values: ['auto', 'compact', 'standard', 'extended'],
+    valueLabels: { auto: 'Automatic (follows saving level)', compact: 'Compact (~4k est. tokens)', standard: 'Standard (~10k est. tokens)', extended: 'Extended (~20k est. tokens)' },
+    default: 'auto',
+    label: 'Context retrieval budget',
+    help:
+      'Maximum estimated token budget used by the Context Engine during progressive disclosure. ' +
+      'Automatic derives the budget from Token saving level (off: 16k, light: 10k, medium: 6k, max: 3k). ' +
+      'Mandatory quality and security policies are never evicted.',
+  },
   'usage.fromTranscripts': {
     section: 'usage',
     type: 'boolean',
@@ -149,6 +172,43 @@ export const SCHEMA = {
       'At the start of a non-trivial task, Claude searches notes for relevant decisions, lessons, and metrics; at the end, proposes what to save ' +
       '(or saves automatically with "Search and save automatically"). Only what is useful in the future, never secrets: notes sync to GitHub with the rest. ' +
       'Off: Claude neither reads nor writes notes.',
+  },
+  'memory.ramEnabled': {
+    section: 'memory',
+    type: 'boolean',
+    default: true,
+    label: 'Temporary working memory (RAM scratchpads in .tmp/ram/)',
+    help:
+      'Stores session-isolated intermediate results and scratchpad notes in .tmp/ram/ (ignored by Git). ' +
+      'Prevents dumping large temporary outputs into the LLM context while allowing targeted excerpt reads.',
+  },
+  'memory.ramRetention': {
+    section: 'memory',
+    type: 'enum',
+    values: ['1h', '6h', '24h', '72h', '7d'],
+    valueLabels: { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '72h': '72 hours', '7d': '7 days' },
+    default: '24h',
+    label: 'RAM retention window',
+    help: 'How long temporary RAM sessions stay on disk before automatic cleanup marks and removes them.',
+  },
+  'memory.romStrict': {
+    section: 'memory',
+    type: 'boolean',
+    default: true,
+    label: 'Strict ROM protection for system policies and configuration',
+    help:
+      'Keeps core policies, instructions, managed external items and hub configuration read-only through the virtual filesystem. ' +
+      'Agents can never overwrite ROM; user edits go through validated Settings and Lab controls.',
+  },
+  'memory.ssdWritePolicy': {
+    section: 'memory',
+    type: 'enum',
+    values: ['allow', 'append-only', 'read-only'],
+    valueLabels: { allow: 'Create and append', 'append-only': 'Append only', 'read-only': 'Read only' },
+    default: 'allow',
+    label: 'Persistent SSD memory write policy',
+    help:
+      'Controls whether authorized writes to memory/ (SSD) may create new notes and append updates, only append to existing notes, or stay read-only.',
   },
   'interface.language': {
     section: 'interface',
@@ -185,6 +245,36 @@ export const SCHEMA = {
     default: '3d',
     label: 'Initial graph view',
     help: 'In 3D drag to rotate, Shift + drag to pan, wheel to zoom. The button in the graph toggles views on the fly.',
+  },
+  'models.mode': {
+    section: 'models',
+    type: 'enum',
+    values: ['single', 'multi', 'hybrid'],
+    valueLabels: { single: 'Single Model', multi: 'Multi Model', hybrid: 'Hybrid' },
+    default: 'multi',
+    label: 'Model assignment mode',
+    help:
+      'Single Model: all agents inherit the same global default configuration. ' +
+      'Multi Model: each agent keeps its own independent model and effort configuration. ' +
+      'Hybrid: a global default applies to every agent unless overridden in the Lab.',
+  },
+  'models.defaultModelTier': {
+    section: 'models',
+    type: 'enum',
+    values: ['inherit', 'high', 'balanced', 'fast'],
+    valueLabels: { inherit: 'Inherit from session', high: 'High', balanced: 'Balanced', fast: 'Fast' },
+    default: 'inherit',
+    label: 'Global default model tier (Single / Hybrid)',
+    help: 'Portable model tier applied by default in Single Model and Hybrid modes, translated per AI tool using providers.json.',
+  },
+  'models.defaultEffortTier': {
+    section: 'models',
+    type: 'enum',
+    values: ['inherit', 'low', 'medium', 'high', 'max'],
+    valueLabels: { inherit: 'Inherit from session', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' },
+    default: 'inherit',
+    label: 'Global default effort tier (Single / Hybrid)',
+    help: 'Portable reasoning effort tier applied by default in Single Model and Hybrid modes, translated per AI tool using providers.json.',
   },
 };
 
@@ -231,6 +321,8 @@ export function settingsProblems(root) {
     for (const [k, v] of Object.entries(o ?? {})) {
       const key = prefix ? `${prefix}.${k}` : k;
       if (key === 'version' || key === LEGACY_GEMINI || k.startsWith('_')) continue;
+      // Structured model policy blocks in settings.json are validated by modelConfigProblems() below
+      if (key === 'models.default' || key === 'models.agents' || key === 'models.projects' || key === 'models.activeProfile') continue;
       if (SCHEMA[key]) {
         if (!valid(SCHEMA[key], v)) {
           out.push(t('settings.problem.disallowedValue', {
@@ -250,6 +342,10 @@ export function settingsProblems(root) {
     }
   };
   walk(data, '');
+  for (const issue of modelConfigProblems(root)) {
+    if (issue.path === 'models.mode') continue; // already reported by SCHEMA validation above
+    out.push(`${SETTINGS_FILE}: ${issue.message}`);
+  }
   return out;
 }
 
@@ -279,7 +375,19 @@ export function writeSettings(root, patch) {
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)) data = {};
   data.version ??= 1;
-  for (const [k, v] of entries) setPath(data, k, v);
+  for (const [k, v] of entries) {
+    setPath(data, k, v);
+    if (k === 'models.defaultModelTier') {
+      data.models.default = data.models.default && typeof data.models.default === 'object' && !Array.isArray(data.models.default) ? data.models.default : {};
+      if (v === 'inherit') delete data.models.default['model-tier'];
+      else data.models.default['model-tier'] = v;
+    }
+    if (k === 'models.defaultEffortTier') {
+      data.models.default = data.models.default && typeof data.models.default === 'object' && !Array.isArray(data.models.default) ? data.models.default : {};
+      if (v === 'inherit') delete data.models.default['effort-tier'];
+      else data.models.default['effort-tier'] = v;
+    }
+  }
   writeJson(file, data);
   return readSettings(root);
 }

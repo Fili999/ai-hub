@@ -61,6 +61,25 @@ export const api = {
   repoPull: (setAside = false) => call('POST', '/api/repo/pull', setAside ? { setAside: true } : {}),
   // push requires explicit confirmation: server rejects requests without "confirm: true"
   repoPush: (message) => call('POST', '/api/repo/push', { confirm: true, ...(message ? { message } : {}) }),
+  // AI-Hub Lab
+  labOverview: () => call('GET', '/api/lab/overview'),
+  labMemory: () => call('GET', '/api/lab/memory'),
+  labRamWrite: (body) => call('POST', '/api/lab/memory/ram/write', body),
+  labRamCleanup: (body) => call('POST', '/api/lab/memory/ram/cleanup', body),
+  labSsdAdd: (body) => call('POST', '/api/lab/memory/ssd/add', body),
+  labModels: (profile) => call('GET', profile ? `/api/lab/models?${new URLSearchParams({ profile })}` : '/api/lab/models'),
+  labSaveModels: (body) => call('POST', '/api/lab/models', body),
+  labModelProfile: (body) => call('POST', '/api/lab/models/profile', body),
+  labMonitor: () => call('GET', '/api/lab/monitor'),
+  labMonitorStatus: (body) => call('POST', '/api/lab/monitor/status', body),
+  labMonitorAsk: (body) => call('POST', '/api/lab/monitor/ask', body),
+  labMonitorAnswer: (body) => call('POST', '/api/lab/monitor/answer', body),
+  labFsTree: (path = '/', depth = 4) => call('GET', `/api/lab/fs/tree?${new URLSearchParams({ path, depth: String(depth) })}`),
+  labFsLs: (path = '/') => call('GET', `/api/lab/fs/ls?${new URLSearchParams({ path })}`),
+  labFsCat: (path, maxChars = 24000) => call('GET', `/api/lab/fs/cat?${new URLSearchParams({ path, maxChars: String(maxChars) })}`),
+  labFsGrep: (q, extra = {}) => call('GET', `/api/lab/fs/grep?${new URLSearchParams({ q, ...extra })}`),
+  labFsFind: (params = {}) => call('GET', `/api/lab/fs/find?${new URLSearchParams(params)}`),
+  labContextPreview: (body) => call('POST', '/api/lab/context/preview', body),
 };
 
 /** Real-time events: calls onChange when hub files change. Auto-reconnects. */

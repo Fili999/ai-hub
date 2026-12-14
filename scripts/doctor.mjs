@@ -9,6 +9,7 @@ import { ensureIndex } from './lib/scan.mjs';
 import { settingsProblems } from './lib/settings.mjs';
 import { PROVIDERS_FILE, providerProblems } from './lib/providers.mjs';
 import { readNotes } from './lib/memory.mjs';
+import { memoryArchitectureProblems } from './lib/memory-manager.mjs';
 import { teamProblems } from './lib/teams.mjs';
 import { verifyEntry } from './lib/approval.mjs';
 import { tFor } from './lib/i18n.mjs';
@@ -75,6 +76,7 @@ if (!positional.length) {
   for (const m of settingsProblems(HUB_ROOT)) add('warn', m);
   if (fs.existsSync(path.join(HUB_ROOT, PROVIDERS_FILE))) for (const m of providerProblems(readJson(path.join(HUB_ROOT, PROVIDERS_FILE), {}))) add('warn', m);
   for (const p of readNotes(HUB_ROOT).problems) add(p.level, p.message);
+  for (const p of memoryArchitectureProblems(HUB_ROOT)) add(p.level, p.message);
   for (const p of teamProblems(HUB_ROOT, index)) add(p.level, p.message);
   const locked = new Set((lock.entries ?? []).map((e) => `${e.kind}:${e.name}`));
   for (const e of all) {

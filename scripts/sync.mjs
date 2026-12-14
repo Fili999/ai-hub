@@ -18,6 +18,7 @@ import { loadLock } from './lib/registry.mjs';
 import { verifyEntry } from './lib/approval.mjs';
 import { parseFrontmatter } from './lib/frontmatter.mjs';
 import { convertAgent, loadProviders, providerPaths } from './lib/providers.mjs';
+import { loadModelConfig, resolveAgentModelPolicy } from './lib/model-config.mjs';
 import { readSettings } from './lib/settings.mjs';
 import { isInside } from './lib/safefs.mjs';
 import { tFor } from './lib/i18n.mjs';
@@ -38,6 +39,8 @@ const log = (...a) => {
 // ---- which tools, and where
 const all = loadProviders(HUB_ROOT);
 const settings = readSettings(HUB_ROOT);
+const requestedProject = flags.project && flags.project !== true ? String(flags.project).trim() : null;
+const modelConfig = loadModelConfig(HUB_ROOT, { project: requestedProject });
 let targets;
 let disabled = []; // tools turned off in Settings: what the hub placed there is removed
 if (flags.target && flags.target !== true) {
@@ -157,7 +160,8 @@ for (const p of targets) {
     else {
       const text = fs.readFileSync(src, 'utf8');
       const { data, body } = parseFrontmatter(text);
-      const conv = convertAgent(p, { name: e.name, data, body, text });
+      const resolved = resolveAgentModelPolicy(p, e.name, data, modelConfig);
+      const conv = convertAgent(p, { name: e.name, data, body, text }, { resolved });
       w = { kind: 'agent', name: e.name, src, dest: path.join(p.paths.agentsDir, conv.file), ...(conv.generated ? { content: conv.content } : {}) };
     }
     if (done.has(w.dest)) {
@@ -221,6 +225,8 @@ if (!dry) {
       root: HUB_ROOT,
       scripts: path.join(HUB_ROOT, 'scripts'),
       index: path.join(HUB_ROOT, INDEX_FILE),
+      modelMode: modelConfig.mode,
+      modelProfile: modelConfig.selectedProfile,
       syncedAt: new Date().toISOString(),
       entries,
     });

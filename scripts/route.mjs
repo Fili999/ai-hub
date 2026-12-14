@@ -9,10 +9,11 @@ import { route } from './lib/route.mjs';
 import { readSettings } from './lib/settings.mjs';
 import { readEvaluations } from './lib/evaluation.mjs';
 import { loadTeams } from './lib/teams.mjs';
+import { buildContextPlan } from './lib/context.mjs';
 import { tFor } from './lib/i18n.mjs';
 
 const t = tFor(HUB_ROOT);
-const { flags, positional } = parseArgs(process.argv.slice(2), { boolean: ['json'] });
+const { flags, positional } = parseArgs(process.argv.slice(2), { boolean: ['json', 'context'] });
 const request = positional.join(' ').trim();
 if (!request) {
   console.error(t('route.cliUsage'));
@@ -36,6 +37,15 @@ try {
 } catch (e) {
   console.error(`✖ ${e.message}`);
   process.exit(2);
+}
+
+if (flags.context) {
+  r.context = buildContextPlan(HUB_ROOT, {
+    query: request,
+    size,
+    team: flags.team && flags.team !== true ? String(flags.team) : null,
+    sessionId: flags.session && flags.session !== true ? String(flags.session) : null,
+  });
 }
 
 if (flags.json) {

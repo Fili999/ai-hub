@@ -123,6 +123,7 @@ Launched with `npm start` (or double-clicking `start.cmd` / `start.command` or d
 |---|---|
 | **Graph** | Visualizes skills and agents as nodes connected by edges in **3D** (drag to rotate, Shift+drag to pan, scroll to zoom; auto-rotates gently until grabbed) or 2D via the bottom-right toggle. Agent→skill links, dependencies, conflicts; filter by category, kind, origin. Clicking a node opens its details. |
 | **Flow** | Column view: agents, skills, required tools. Type a goal to see which skills the orchestrator would use, with missing tools highlighted. |
+| **Lab** | Interactive Context & Memory workbench: live Architecture overview (CPU/LLM, Context/Token Engine, Unix VFS, ROM/RAM/SSD), **Agent Monitor** (live RAM session steps, status and open questions/answers via SSE + recent local activity), Memory layer controls & cleanup, Single / Multi / Hybrid model assignment with per-project profiles (Project A, B, …), auto-sync and live per-tool adapter matrix, Unix VFS Context Explorer & Progressive Disclosure simulator, and Performance & Diagnostics. |
 | **Catalog** | Searchable directory with description, categories, risk rating, and origin. |
 | **Teams** | Teams grouped by domain (social media, mobile apps, websites, software…), divided into roles (research, development, security…) with their agents and skills. For each team: members, graph, and flow scoped to that team. **New team** guides member assignment per role; **Categories** manages categories. Elements can belong to multiple teams. |
 | **Create** | Five-step wizard to create a skill or agent without an empty file: type, identity (title, name, goal, role, description), content (when to use, procedure, expected output, warnings, limits; for agents: workflow and constraints; plus custom sections), settings (model, effort, tools, category, commands, MCP servers, dependencies, conflicts, connected agent/skills), and save destination. Live preview on the right with manual editing in final step. Fields have no length limits. |
@@ -135,7 +136,16 @@ The **Welcome** page (first launch, or *First-time setup* in Settings) asks for 
 
 Top bar: **GitHub** button (sync status), catalog hash (`#a1b2c3d`: changes on modifications), **Settings** gear, and **light/dark** theme toggle.
 
-**Settings** (`settings.json`) controls: which AI tools the hub installs into, whether your AI assistant can auto-install missing programs, whether sync between computers through GitHub is on, SkillSpector behavior (Block, Warn, Off; with or without AI analysis), and whether graph opens in 3D or 2D. New options declared in `scripts/lib/settings.mjs` appear automatically. Theme follows OS until overridden.
+**Settings** (`settings.json`) controls: which AI tools the hub installs into, whether your AI assistant can auto-install missing programs, whether sync between computers through GitHub is on, SkillSpector behavior (Block, Warn, Off; with or without AI analysis), memory layers (RAM working memory and retention, strict ROM protection, SSD mode and write policy), token-saving level and context budget, model assignment mode (Single / Multi / Hybrid), and whether graph opens in 3D or 2D. New options declared in `scripts/lib/settings.mjs` appear automatically. Theme follows OS until overridden.
+
+## Context Engineering, Memory Layers & Model Assignment
+
+AI Hub organizes knowledge into three logical layers exposed through a safe Unix-style virtual filesystem (`npm run fs`) and a progressive-disclosure Context Engine (`npm run context`):
+
+- **ROM** (`/memory/rom`, `/context/system`): protected policies, core instructions, managed external copies and hub configuration — read-only for agents.
+- **RAM** (`/memory/ram/<session>/`): temporary session-isolated working memory stored in `.tmp/ram/` (excluded from Git), with configurable retention and automatic cleanup.
+- **SSD** (`/memory/ssd/`): persistent Markdown notes (`memory/decisions`, `memory/lessons`, `memory/metrics`) compatible with Obsidian, secret-scanned and Git-tracked.
+- **Model Assignment** (`npm run models` or **Lab → Model Assignment**): switch between **Single Model** (one global default for all agents), **Multi Model** (independent per-agent settings), and **Hybrid** (global default with targeted per-agent overrides) across Claude Code, Codex, Antigravity CLI and OpenCode without editing agent files. With `providers.autoSync` enabled (default), linked AI tools refresh automatically after every save or file edit while manual **Sync to AI tools** (`npm run sync`) remains available at any time.
 
 ### Interface Security
 

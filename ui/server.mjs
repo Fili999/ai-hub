@@ -37,6 +37,16 @@ import { BODY_MAX, createItem, createOptions, previewItem } from '../scripts/lib
 import { checkPatch, readSettings, settingsView, writeSettings } from '../scripts/lib/settings.mjs';
 import { resolveScanner, scannerVersion } from '../scripts/lib/spector.mjs';
 import { verifyEntry } from '../scripts/lib/approval.mjs';
+import { contextBudgetPolicy, savingRules } from '../scripts/lib/budget.mjs';
+import { MemoryError, addNote } from '../scripts/lib/memory.mjs';
+import { RamError, answerRamQuestion, appendRamEntry, askRamQuestion, cleanupRam, readRetrievalMetrics, updateRamStatus, writeRamEntry } from '../scripts/lib/ram.mjs';
+import { inspectMemoryArchitecture } from '../scripts/lib/memory-manager.mjs';
+import { deleteModelProfile, resolveModelMatrix, saveModelConfig, setActiveModelProfile } from '../scripts/lib/model-config.mjs';
+import { inspectAgentMonitor } from '../scripts/lib/monitor.mjs';
+import { PermissionError } from '../scripts/lib/permissions.mjs';
+import { VfsError, cat as vfsCat, find as vfsFind, grep as vfsGrep, ls as vfsLs, tree as vfsTree } from '../scripts/lib/vfs.mjs';
+import { buildContextPlan } from '../scripts/lib/context.mjs';
+import { autoSyncStatus } from '../scripts/lib/autosync.mjs';
 
 const UI_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(UI_DIR, 'public');
@@ -77,17 +87,20 @@ const REF_ITEM_RE = /^(?:(?:skill|agent):)?[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
 const trMain = tFor(HUB_ROOT); // messages printed when the file is run directly
 
-export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = false, allowLocal = false, open = false, quiet = false, idleExitMs = 0, onIdle = null, updater = null } = {}) {
+export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = false, allowLocal = false, open = false, quiet = false, idleExitMs = 0, onIdle = null, updater = null, watchMs = 1500, syncEnv = null } = {}) {
   const tr = tFor(root); // the hub language is re-read on every message
   const token = crypto.randomBytes(24).toString('base64url');
   let hosts = new Set();
   let origins = new Set();
   const clients = new Set();
   const cache = new Map();
+  let lastAutoSync = null;
+  let autoSyncTimer = null;
+  const effectiveEnv = () => (syncEnv ? { ...process.env, ...syncEnv } : process.env);
 
   // ---------------------------------------------------------------- utilities
-  const watchKey = () => {
-    const extra = ['dependencies.json', 'docs/guide.md', 'package.json', 'settings.json', 'teams.json', 'hub.config.json']
+  const statListKey = (files) =>
+    files
       .map((f) => {
         try {
           const st = fs.statSync(path.join(root, f));
@@ -97,8 +110,29 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
         }
       })
       .join('|');
-    return `${fingerprint(root)}|${extra}`;
+
+  const ramWatchKey = () => {
+    const base = path.join(root, '.tmp', 'ram');
+    try {
+      const ents = fs.readdirSync(base, { withFileTypes: true });
+      const parts = [];
+      for (const ent of ents) {
+        if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+        try {
+          const st = fs.lstatSync(path.join(base, ent.name, '_meta.json'));
+          if (!st.isSymbolicLink() && st.isFile()) parts.push(`${ent.name}:${st.size}:${Math.round(st.mtimeMs)}`);
+        } catch {
+          /* session without meta */
+        }
+      }
+      return parts.sort().join(',');
+    } catch {
+      return '';
+    }
   };
+
+  const watchKey = () => `${fingerprint(root)}|${statListKey(['dependencies.json', 'docs/guide.md', 'package.json', 'settings.json', 'teams.json', 'hub.config.json', 'providers.json'])}|ram:${ramWatchKey()}`;
+  const syncWatchKey = () => `${fingerprint(root)}|${statListKey(['settings.json', 'providers.json'])}`;
 
   const cached = (name, ttlMs, compute, { force = false } = {}) => {
     const key = watchKey();
@@ -120,7 +154,7 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
     return new Promise((resolve) => {
       const child = spawn(process.execPath, [path.join(SCRIPTS, script), ...args], {
         cwd: root,
-        env: { ...process.env, AI_HUB_ROOT: root, NO_COLOR: '1' },
+        env: { ...effectiveEnv(), AI_HUB_ROOT: root, NO_COLOR: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -153,25 +187,63 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
     }
   };
 
-  // ---------------------------------------------------------------- SSE
+  // ---------------------------------------------------------------- SSE & auto-sync
   let lastKey = watchKey();
+  let lastSyncKey = syncWatchKey();
   const broadcast = (event, data) => {
     const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of clients) c.write(msg);
   };
-  const tick = () => {
+
+  async function maybeAutoSync(reason = 'change') {
+    const status = autoSyncStatus(root, effectiveEnv());
+    if (!status.eligible) return { ran: false, skipped: true, reason: status.reason, providers: status.enabled };
+    const r = await exclusive(() => runScript('sync.mjs', ['--quiet'], { timeout: 60000 }));
+    lastSyncKey = syncWatchKey();
+    cache.delete('system');
+    cache.delete('guide');
+    const summary = {
+      ran: true,
+      skipped: false,
+      ok: r.code === 0,
+      reason,
+      at: new Date().toISOString(),
+      providers: status.enabled,
+      output: combine(r),
+    };
+    lastAutoSync = summary;
+    broadcast('autosync', summary);
+    return summary;
+  }
+
+  const scheduleAutoSync = (reason) => {
+    if (autoSyncTimer) clearTimeout(autoSyncTimer);
+    autoSyncTimer = setTimeout(() => {
+      autoSyncTimer = null;
+      maybeAutoSync(reason).catch(() => {});
+    }, Math.min(400, Math.max(80, Math.floor(watchMs / 3))));
+    autoSyncTimer.unref();
+  };
+
+  const tick = ({ skipAutoSync = false } = {}) => {
     let key;
+    let sKey;
     try {
       key = watchKey();
+      sKey = syncWatchKey();
     } catch {
       return;
+    }
+    if (sKey !== lastSyncKey) {
+      lastSyncKey = sKey;
+      if (!skipAutoSync) scheduleAutoSync('watch');
     }
     if (key !== lastKey) {
       lastKey = key;
       broadcast('change', { at: new Date().toISOString() });
     }
   };
-  const poller = setInterval(tick, 1500);
+  const poller = setInterval(() => tick(), watchMs);
   poller.unref();
   const keepAlive = setInterval(() => {
     for (const c of clients) c.write(': ping\n\n');
@@ -257,8 +329,9 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
     'POST /api/create': async (b) => {
       const r = await exclusive(() => createItem(root, b));
       cache.clear();
-      tick();
-      return r;
+      const autoSync = await maybeAutoSync('create');
+      tick({ skipAutoSync: true });
+      return { ...r, autoSync };
     },
 
     'GET /api/search': (_b, q) => {
@@ -420,8 +493,9 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       const extra = [...(pkg ? ['--package'] : [`--only=${only.join(',')}`]), '--via=ui', `--to=${(to.length ? to : ['global']).join(',')}`, ...(category.length ? [`--category=${category.join(',')}`] : []), ...(commit ? [`--expect-commit=${commit}`] : []), ...(b.force === true ? ['--force'] : [])];
       // each item passes through SkillSpector before being written: may take a few minutes
       const r = await exclusive(() => runScript('install.mjs', [...args, ...extra], { timeout: 30 * 60 * 1000 }));
-      tick();
-      return { ok: r.code === 0, output: combine(r) };
+      const autoSync = r.code === 0 ? await maybeAutoSync('install') : { ran: false, skipped: true, reason: 'install-failed' };
+      tick({ skipAutoSync: true });
+      return { ok: r.code === 0, output: combine(r), autoSync };
     },
 
     // approval state verified on this machine (hash recomputed): approved, review pending, content mismatch
@@ -438,15 +512,17 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       if (!['skill', 'agent'].includes(kind) || !isSafeName(name)) throw new HubError(tr('server.badItem'));
       const r = await exclusive(() => runScript('install.mjs', ['--approve', name, `--kind=${kind}`, '--via=ui'], { timeout: 30 * 60 * 1000 }));
       cache.delete('approvals');
-      tick();
-      return { ok: r.code === 0, output: combine(r) };
+      const autoSync = r.code === 0 ? await maybeAutoSync('approve') : { ran: false, skipped: true, reason: 'approve-failed' };
+      tick({ skipAutoSync: true });
+      return { ok: r.code === 0, output: combine(r), autoSync };
     },
 
     'POST /api/update': async (b) => {
       const names = list(b.names, 'names', (n) => REF_ITEM_RE.test(n) && !n.includes(':'), { max: 50 });
       const r = await exclusive(() => runScript('install.mjs', ['--update', ...names, '--via=ui'], { timeout: 30 * 60 * 1000 }));
-      tick();
-      return { ok: r.code === 0, output: combine(r) };
+      const autoSync = r.code === 0 ? await maybeAutoSync('update') : { ran: false, skipped: true, reason: 'update-failed' };
+      tick({ skipAutoSync: true });
+      return { ok: r.code === 0, output: combine(r), autoSync };
     },
 
     'POST /api/remove': async (b) => {
@@ -454,8 +530,9 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       const name = str(b.name, 'name', { max: 80 });
       if (!['skill', 'agent'].includes(kind) || !isSafeName(name)) throw new HubError(tr('server.badItem'));
       const r = await exclusive(() => runScript('install.mjs', ['--remove', name, `--kind=${kind}`, '--yes']));
-      tick();
-      return { ok: r.code === 0, output: combine(r) };
+      const autoSync = r.code === 0 ? await maybeAutoSync('remove') : { ran: false, skipped: true, reason: 'remove-failed' };
+      tick({ skipAutoSync: true });
+      return { ok: r.code === 0, output: combine(r), autoSync };
     },
 
     // ---- settings (settings.json): schema keys and values only
@@ -471,8 +548,10 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
         throw new HubError(e.message);
       }
       const values = await exclusive(() => writeSettings(root, b.values));
-      tick();
-      return { ok: true, values };
+      const affectsSync = Object.keys(b.values ?? {}).some((k) => k.startsWith('providers.') || k.startsWith('models.'));
+      const autoSync = affectsSync ? await maybeAutoSync('settings') : { ran: false, skipped: true, reason: 'unrelated-setting' };
+      tick({ skipAutoSync: true });
+      return { ok: true, values, autoSync };
     },
 
     // ---- usage and estimated token consumption (updates usage/<computer>.json if setting enabled)
@@ -546,6 +625,365 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       cache.delete('system');
       cache.delete('guide');
       return { ok: r.code === 0, output: combine(r) };
+    },
+
+    // ---- AI-Hub Lab: architecture overview, ROM/RAM/SSD memory, model assignment, Unix VFS & context engine
+    'GET /api/lab/overview': () => {
+      const index = ensureIndex(root);
+      const settings = readSettings(root);
+      const memory = inspectMemoryArchitecture(root);
+      const models = resolveModelMatrix(root, index.agents, settings);
+      const budget = contextBudgetPolicy(settings['tokens.savingLevel'], settings['tokens.contextBudget']);
+      const rules = savingRules(settings['tokens.savingLevel'], tr);
+      const telemetry = readRetrievalMetrics(root);
+      const monitor = inspectAgentMonitor(root, { includeTranscripts: false, env: effectiveEnv() });
+      return {
+        architecture: {
+          skillsCount: index.skills.length,
+          agentsCount: index.agents.length,
+          workflowsCount: index.workflows?.length ?? 0,
+          enabledProviders: models.enabledProviders,
+          modelMode: models.mode,
+          activeProfile: models.activeProfile,
+          savingLevel: settings['tokens.savingLevel'],
+          contextBudget: settings['tokens.contextBudget'],
+          budgetPolicy: budget,
+          savingRules: rules,
+        },
+        memory,
+        models: {
+          mode: models.mode,
+          activeProfile: models.activeProfile,
+          profilesCount: models.profiles.length,
+          enabledProviders: models.enabledProviders,
+          validation: models.validation,
+          overridesCount: Object.keys(models.config.agents).length,
+        },
+        monitorSummary: monitor.summary,
+        autoSync: { ...autoSyncStatus(root, effectiveEnv()), last: lastAutoSync },
+        telemetry,
+        diagnostics: {
+          warnings: [
+            ...memory.warnings,
+            ...models.validation.issues.map((i) => ({ level: i.level, layer: 'MODELS', file: i.path, message: i.message })),
+          ],
+        },
+      };
+    },
+
+    'GET /api/lab/memory': () => inspectMemoryArchitecture(root),
+
+    'POST /api/lab/memory/ram/write': (b) => {
+      const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
+      const file = str(b.file, 'file', { max: 120 });
+      const content = str(b.content, 'content', { max: 200_000 });
+      const task = str(b.task, 'task', { optional: true, max: 200 });
+      const agent = str(b.agent, 'agent', { optional: true, max: 80 });
+      const mode = b.append === true ? 'append' : 'write';
+      const overwrite = b.overwrite === true;
+      return exclusive(() => {
+        try {
+          const result =
+            mode === 'append'
+              ? appendRamEntry(root, sessionId, file, content, { createIfMissing: true, task, agent })
+              : writeRamEntry(root, sessionId, file, content, { overwrite, task, agent });
+          tick();
+          return { ok: true, result };
+        } catch (e) {
+          if (e instanceof PermissionError) throw new HubError(e.message, 403);
+          if (e instanceof RamError) throw new HubError(e.message, 400);
+          throw e;
+        }
+      });
+    },
+
+    'POST /api/lab/memory/ram/cleanup': (b) => {
+      const all = b.all === true;
+      const sessionId = str(b.sessionId, 'sessionId', { optional: true, max: 64 }) ?? null;
+      if (all && b.confirm !== true) throw new HubError(tr('server.confirmNeeded'), 400);
+      return exclusive(() => {
+        try {
+          const result = cleanupRam(root, { sessionId, all });
+          tick();
+          return { ok: true, ...result };
+        } catch (e) {
+          if (e instanceof RamError) throw new HubError(e.message, 400);
+          throw e;
+        }
+      });
+    },
+
+    'POST /api/lab/memory/ssd/add': (b) => {
+      const type = str(b.type, 'type', { max: 20 });
+      const title = str(b.title, 'title', { max: 120 });
+      const body = str(b.body, 'body', { max: 4000 });
+      const project = str(b.project, 'project', { optional: true, max: 80 }) ?? '';
+      const tags = Array.isArray(b.tags)
+        ? list(b.tags, 'tags', (x) => x.length <= 40, { max: 20 })
+        : str(b.tags, 'tags', { optional: true, max: 300 }) ?? '';
+      const settings = readSettings(root);
+      if (settings['memory.mode'] === 'off') throw new HubError(tr('permissions.ssdDisabled'), 403);
+      if (settings['memory.ssdWritePolicy'] === 'read-only') throw new HubError(tr('permissions.ssdReadOnly', { path: '/memory/ssd' }), 403);
+      if (settings['memory.ssdWritePolicy'] === 'append-only') throw new HubError(tr('permissions.ssdAppendOnly', { path: '/memory/ssd' }), 403);
+      return exclusive(() => {
+        try {
+          const file = addNote(root, { type, title, body, tags, project });
+          tick();
+          return { ok: true, file };
+        } catch (e) {
+          if (e instanceof MemoryError) throw new HubError(e.message, 400);
+          throw e;
+        }
+      });
+    },
+
+    'GET /api/lab/models': (_b, q) => {
+      const index = ensureIndex(root);
+      const profile = (q.get('profile') ?? '').slice(0, 60) || null;
+      return {
+        ...resolveModelMatrix(root, index.agents, readSettings(root), { profile }),
+        autoSync: { ...autoSyncStatus(root, effectiveEnv()), last: lastAutoSync },
+      };
+    },
+
+    'POST /api/lab/models': async (b) => {
+      if (!b || typeof b !== 'object' || Array.isArray(b) || !b.mode) throw new HubError('Missing field "mode".', 400);
+      const project = str(b.project, 'project', { optional: true, max: 60 }) ?? null;
+      const label = str(b.label, 'label', { optional: true, max: 60 }) ?? null;
+      const activate = b.activate === true ? true : null;
+      const index = ensureIndex(root);
+      const saved = await exclusive(() => {
+        try {
+          return saveModelConfig(
+            root,
+            { mode: b.mode, default: b.default ?? {}, agents: b.agents ?? {} },
+            { knownAgents: index.agents.map((a) => a.name), project, label, activate },
+          );
+        } catch (e) {
+          throw new HubError(e.message, 400);
+        }
+      });
+      cache.clear();
+      const affectsActive = activate === true || !project || project === saved.config.activeProfile;
+      const autoSync = affectsActive ? await maybeAutoSync('models') : { ran: false, skipped: true, reason: 'inactive-profile' };
+      tick({ skipAutoSync: true });
+      return {
+        ok: true,
+        ...saved,
+        autoSync,
+        matrix: {
+          ...resolveModelMatrix(root, index.agents, readSettings(root), { profile: project ?? saved.config.activeProfile }),
+          autoSync: { ...autoSyncStatus(root, effectiveEnv()), last: lastAutoSync },
+        },
+      };
+    },
+
+    'POST /api/lab/models/profile': async (b) => {
+      const action = str(b.action, 'action', { max: 20 });
+      const id = str(b.id, 'id', { max: 60 });
+      const index = ensureIndex(root);
+      if (action === 'activate') {
+        const cfg = await exclusive(() => {
+          try {
+            return setActiveModelProfile(root, id);
+          } catch (e) {
+            throw new HubError(e.message, 400);
+          }
+        });
+        cache.clear();
+        const autoSync = await maybeAutoSync('profile-switch');
+        tick({ skipAutoSync: true });
+        return {
+          ok: true,
+          activeProfile: cfg.activeProfile,
+          autoSync,
+          matrix: {
+            ...resolveModelMatrix(root, index.agents, readSettings(root), { profile: cfg.activeProfile }),
+            autoSync: { ...autoSyncStatus(root, effectiveEnv()), last: lastAutoSync },
+          },
+        };
+      }
+      if (action === 'delete') {
+        if (b.confirm !== true) throw new HubError(tr('server.confirmNeeded'), 400);
+        const cfg = await exclusive(() => {
+          try {
+            return deleteModelProfile(root, id);
+          } catch (e) {
+            throw new HubError(e.message, 400);
+          }
+        });
+        cache.clear();
+        const autoSync = await maybeAutoSync('profile-delete');
+        tick({ skipAutoSync: true });
+        return {
+          ok: true,
+          activeProfile: cfg.activeProfile,
+          autoSync,
+          matrix: {
+            ...resolveModelMatrix(root, index.agents, readSettings(root), { profile: cfg.activeProfile }),
+            autoSync: { ...autoSyncStatus(root, effectiveEnv()), last: lastAutoSync },
+          },
+        };
+      }
+      throw new HubError(tr('server.badAction'), 400);
+    },
+
+    // ---- Live Agent Monitor & Questions (RAM status + passive local transcript activity)
+    'GET /api/lab/monitor': () => inspectAgentMonitor(root, { env: effectiveEnv() }),
+
+    'POST /api/lab/monitor/status': (b) => {
+      const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
+      const status = str(b.status, 'status', { optional: true, max: 30 }) ?? 'running';
+      const agent = str(b.agent, 'agent', { optional: true, max: 80 });
+      const project = str(b.project, 'project', { optional: true, max: 60 });
+      const task = str(b.task, 'task', { optional: true, max: 200 });
+      const currentStep = str(b.currentStep, 'currentStep', { optional: true, max: 240 });
+      const model = str(b.model, 'model', { optional: true, max: 120 });
+      const progress = b.progress !== undefined && b.progress !== null && b.progress !== '' ? Number(b.progress) : undefined;
+      return exclusive(() => {
+        try {
+          const result = updateRamStatus(root, sessionId, { agent, project, task, status, currentStep, progress, model });
+          tick({ skipAutoSync: true });
+          return { ok: true, ...result };
+        } catch (e) {
+          if (e instanceof PermissionError) throw new HubError(e.message, 403);
+          if (e instanceof RamError) throw new HubError(e.message, 400);
+          throw e;
+        }
+      });
+    },
+
+    'POST /api/lab/monitor/ask': (b) => {
+      const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
+      const text = str(b.text, 'text', { max: 1000 });
+      const agent = str(b.agent, 'agent', { optional: true, max: 80 });
+      const project = str(b.project, 'project', { optional: true, max: 60 });
+      const task = str(b.task, 'task', { optional: true, max: 200 });
+      const options = Array.isArray(b.options)
+        ? list(b.options, 'options', (x) => x.length <= 80, { max: 6 })
+        : str(b.options, 'options', { optional: true, max: 400 }) ?? '';
+      return exclusive(() => {
+        try {
+          const result = askRamQuestion(root, sessionId, { agent, project, task, text, options });
+          tick({ skipAutoSync: true });
+          return { ok: true, ...result };
+        } catch (e) {
+          if (e instanceof PermissionError) throw new HubError(e.message, 403);
+          if (e instanceof RamError) throw new HubError(e.message, 400);
+          throw e;
+        }
+      });
+    },
+
+    'POST /api/lab/monitor/answer': (b) => {
+      const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
+      const questionId = str(b.questionId, 'questionId', { max: 64 });
+      const answer = str(b.answer, 'answer', { max: 2000 });
+      return exclusive(() => {
+        try {
+          const result = answerRamQuestion(root, sessionId, questionId, answer);
+          tick({ skipAutoSync: true });
+          return { ok: true, ...result };
+        } catch (e) {
+          if (e instanceof PermissionError) throw new HubError(e.message, 403);
+          if (e instanceof RamError) throw new HubError(e.message, 400);
+          throw e;
+        }
+      });
+    },
+
+    'GET /api/lab/fs/tree': (_b, q) => {
+      const vp = (q.get('path') ?? '/').slice(0, 300);
+      const depth = Math.min(Math.max(Number(q.get('depth')) || 4, 1), 6);
+      try {
+        return vfsTree(root, vp, { actor: 'agent', maxDepth: depth });
+      } catch (e) {
+        if (e instanceof VfsError) throw new HubError(e.message, e.code === 'ENOENT' ? 404 : 400);
+        throw e;
+      }
+    },
+
+    'GET /api/lab/fs/ls': (_b, q) => {
+      const vp = (q.get('path') ?? '/').slice(0, 300);
+      try {
+        return vfsLs(root, vp, { actor: 'agent' });
+      } catch (e) {
+        if (e instanceof VfsError) throw new HubError(e.message, e.code === 'ENOENT' ? 404 : 400);
+        throw e;
+      }
+    },
+
+    'GET /api/lab/fs/cat': (_b, q) => {
+      const vp = (q.get('path') ?? '').slice(0, 300);
+      if (!vp) throw new HubError('Missing query parameter "path".', 400);
+      const maxChars = Math.min(Math.max(Number(q.get('maxChars')) || 24000, 100), 100000);
+      const metaOnly = q.get('meta') === '1';
+      try {
+        return vfsCat(root, vp, { actor: 'agent', maxChars, metadataOnly: metaOnly });
+      } catch (e) {
+        if (e instanceof VfsError) throw new HubError(e.message, e.code === 'ENOENT' ? 404 : e.code === 'EACCES' ? 403 : 400);
+        throw e;
+      }
+    },
+
+    'GET /api/lab/fs/grep': (_b, q) => {
+      const pattern = (q.get('q') ?? '').slice(0, 200);
+      if (!pattern) throw new HubError('Missing query parameter "q".', 400);
+      const vp = (q.get('path') ?? '/').slice(0, 300);
+      const layer = q.get('layer') && /^(ROM|RAM|SSD)$/i.test(q.get('layer')) ? q.get('layer').toUpperCase() : null;
+      const maxMatches = Math.min(Math.max(Number(q.get('limit')) || 40, 1), 100);
+      try {
+        return vfsGrep(root, pattern, vp, { actor: 'agent', layer, maxMatches });
+      } catch (e) {
+        if (e instanceof VfsError) throw new HubError(e.message, 400);
+        throw e;
+      }
+    },
+
+    'GET /api/lab/fs/find': (_b, q) => {
+      const vp = (q.get('path') ?? '/').slice(0, 300);
+      try {
+        return vfsFind(
+          root,
+          {
+            name: (q.get('name') ?? '').slice(0, 120) || undefined,
+            type: (q.get('type') ?? '').slice(0, 40) || undefined,
+            layer: (q.get('layer') ?? '').slice(0, 10) || undefined,
+            tag: (q.get('tag') ?? '').slice(0, 40) || undefined,
+            project: (q.get('project') ?? '').slice(0, 80) || undefined,
+            limit: Math.min(Math.max(Number(q.get('limit')) || 100, 1), 300),
+          },
+          vp,
+          { actor: 'agent' },
+        );
+      } catch (e) {
+        if (e instanceof VfsError) throw new HubError(e.message, 400);
+        throw e;
+      }
+    },
+
+    'POST /api/lab/context/preview': (b) => {
+      const query = str(b.query, 'query', { optional: true, max: 500 }) ?? '';
+      const agent = str(b.agent, 'agent', { optional: true, max: 80 }) ?? null;
+      const size = str(b.size, 'size', { optional: true, max: 20 });
+      if (size && !['small', 'medium', 'large'].includes(size)) throw new HubError('Invalid field "size".', 400);
+      const sessionId = str(b.sessionId, 'sessionId', { optional: true, max: 64 }) ?? null;
+      const project = str(b.project, 'project', { optional: true, max: 80 }) ?? null;
+      const savingLevel = str(b.savingLevel, 'savingLevel', { optional: true, max: 20 }) ?? null;
+      const contextBudget = str(b.contextBudget, 'contextBudget', { optional: true, max: 20 }) ?? null;
+      const alreadyLoaded = list(b.alreadyLoaded, 'alreadyLoaded', (x) => x.length <= 200, { max: 50 });
+      if (!query && !agent) throw new HubError('Provide a task query or select an agent.', 400);
+      return buildContextPlan(root, {
+        query,
+        size,
+        agent,
+        sessionId,
+        project,
+        savingLevel,
+        contextBudget,
+        alreadyLoaded,
+        recordMetric: b.recordMetric !== false,
+      });
     },
   };
 
@@ -734,6 +1172,7 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       new Promise((resolve) => {
         clearInterval(poller);
         clearInterval(keepAlive);
+        if (autoSyncTimer) clearTimeout(autoSyncTimer);
         updater?.stop();
         if (idleCheck) clearInterval(idleCheck);
         for (const c of clients) c.end();

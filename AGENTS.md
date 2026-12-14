@@ -18,7 +18,7 @@ An open-source hub that keeps your **skills** (procedures), **agents** (roles), 
 
 ## Map
 
-- `scripts/lib/` — the modules: `scan.mjs` (catalog), `route.mjs` (routing), `providers.mjs` (AI tools and agent conversion), `settings.mjs` (options schema), `create.mjs` (guided creation), `install`/`approval`/`spector` (safe installs), `safefs` (writes that never follow symlinks: use it for any new write), `integrity`/`hublock` (snapshot, atomic replace, install lock), `teams.mjs`, `memory.mjs`, `evaluation.mjs`, `i18n.mjs`.
+- `scripts/lib/` — the modules: `scan.mjs` (catalog), `route.mjs` (routing), `context.mjs` (progressive-disclosure context engine), `vfs.mjs` (Unix-style virtual filesystem), `permissions.mjs` (ROM/RAM/SSD access control), `ram.mjs`, `monitor.mjs` & `memory-manager.mjs` (working memory, live agent status/questions & layered memory), `model-config.mjs` & `autosync.mjs` (Single/Multi/Hybrid + per-project profiles & automatic sync), `providers.mjs` (AI tools and agent conversion), `settings.mjs` (options schema), `budget.mjs` (token efficiency & context budgets), `create.mjs` (guided creation), `install`/`approval`/`spector` (safe installs), `safefs` (safe reads/writes that never follow symlinks: use it for any new filesystem I/O), `integrity`/`hublock` (snapshot, atomic replace, install lock), `teams.mjs`, `memory.mjs`, `evaluation.mjs`, `i18n.mjs`.
 - `scripts/*.mjs` — the commands (`npm run <name>`); `ui/server.mjs` + `ui/public/` — the local web interface.
 - `providers.json`, `dependencies.json`, `settings.json`, `hub.config.json` — configuration; `i18n/` — messages; `docs/` — documentation.
 - `tests/` — `npm test` runs them all.

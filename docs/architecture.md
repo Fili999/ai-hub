@@ -13,8 +13,12 @@ Each section specifies what is **implemented** (verified by automated tests) and
 | Workflow | Phases, dependencies, checkpoints, and quality gates of a process | `workflows/<name>.md` | Implemented (first: `code-change`); selected by `route.mjs` |
 | Tool, script, hook | Deterministic actions and checks | `scripts/`, `.githooks/` | Implemented |
 | Registry | Authoritative source of metadata and relationships | `registry.json`, `manifest.lock.json` | Implemented |
-| Memory | Persistent, retrievable knowledge | — | Planned (Phase H) |
-| Quality gate | Mandatory check before proceeding | `quality-gate` skill (with `acceptance-criteria`) | Procedure implemented; automated use in workflows: Phase E |
+| Memory (ROM / RAM / SSD) | Layered knowledge: protected ROM policies/configs, ephemeral `.tmp/ram/` sessions, persistent `memory/` Markdown vault | `scripts/lib/permissions.mjs`, `ram.mjs`, `memory.mjs`, `memory-manager.mjs` | Implemented |
+| Virtual File System (Unix VFS) | Safe composable interface (`ls`, `cat`, `grep`, `find`, `write`, `append`, `tree`) over `/context` and `/memory` | `scripts/lib/vfs.mjs`, `scripts/fs.mjs` | Implemented |
+| Context Engine & Token Budget | Progressive disclosure (discover → rank → budget → selective read) integrated with `budget.mjs` | `scripts/lib/context.mjs`, `scripts/context.mjs` | Implemented |
+| Model Assignment Policy | Model-independent Single / Multi / Hybrid assignment using `providers.json` adapters | `scripts/lib/model-config.mjs`, `scripts/models.mjs` | Implemented |
+| AI-Hub Lab | Local web interface for architecture overview, ROM/RAM/SSD controls, model policy, VFS explorer and diagnostics | `ui/public/js/views/lab.js`, `/api/lab/*` | Implemented |
+| Quality gate | Mandatory check before proceeding | `quality-gate` skill (with `acceptance-criteria`) | Procedure implemented; protected from context budget eviction |
 
 Rules: an agent may have zero, one, or multiple skills; a skill is shared across agents without copying; never create an agent for a single task. The orchestrator activates only the minimal sub-team required: simple tasks are handled directly without agents.
 
@@ -40,7 +44,8 @@ AI Hub is not tied to a single domain (apps, social, websites): today those are 
 | `brand/brand-kit.json` | Brand identity for video: colors, fonts, logo, captions, motion graphics, audio, music | `brand-kit` skill, `video.mjs brand` | Yes |
 | `local.json` | Machine-specific settings (audio library folder) | `video.mjs library set` | **No** |
 | `teams.json` | Domain teams: roles with agents and skills | Teams tab, `scripts/team.mjs` | Yes |
-| `memory/` | Memory: decisions, lessons, metrics (Markdown, Obsidian vault format; `.obsidian/` excluded) | `scripts/memory.mjs`, `memory` skill, or manual | Yes |
+| `memory/` | SSD persistent memory: decisions, lessons, metrics (Markdown, Obsidian vault format; `.obsidian/` excluded) | `scripts/memory.mjs`, `scripts/lib/vfs.mjs`, `memory` skill, or manual | Yes |
+| `.tmp/ram/<session>/` | RAM temporary working memory: session-isolated scratchpads, intermediate artifacts and numeric retrieval telemetry | `scripts/lib/ram.mjs`, `scripts/fs.mjs`, Lab UI | **No** (`.tmp/` ignored) |
 | `evaluations/<machine>.jsonl` | One line per task: self-critique scores, gate outcome, attempts, routing | `scripts/evaluate.mjs` (`self-critique` skill) | Yes |
 | `usage/<machine>.json` | Daily skill and agent usages (names and counts only), one per machine | `scripts/usage.mjs` and `/api/usage`, from AI session history | Yes |
 | `index/skillindex.json` | Derived index (catalog, graph edges, diagnostics) | `scripts/inventory.mjs` (auto-regenerated) | **No** |
@@ -50,11 +55,11 @@ No duplicate registries exist. Future extensions (approvals, capabilities) belon
 
 ## Data Flow
 
-1. **Discovery**: `scan.mjs` reads skill and agent frontmatter, applies `registry.json` and `manifest.lock.json`, and produces the index.
-2. **Search and Routing**: `search.mjs` searches the index (synonyms); `route.mjs` suggests execution mode (direct, workflow, general method), workflow, and skills per capability, plus token saving level if enabled. Used by orchestrator.
-3. **Verification**: `doctor.mjs` checks missing commands, dependencies, duplicates, conflicts, external integrity, and `settings.json`.
-4. **Activation**: `sync.mjs` links each skill and agent to target AI directories (symlink on macOS/Linux, junction on Windows, copy as fallback).
-5. **Cross-Machine Sync**: Git via GitHub (`repo.mjs`: fast-forward only, never `--force`, secret scan before push). Following a `git pull`, the `post-merge` hook runs sync.
+1. **Discovery**: `scan.mjs` reads skill, agent and workflow frontmatter, applies `registry.json` and `manifest.lock.json`, and produces `index/skillindex.json`.
+2. **Search, Routing and Context Retrieval**: `search.mjs` searches the index; `route.mjs` proposes mode, workflow, capabilities, team and token-saving rules; `context.mjs` applies progressive disclosure (compact index discovery → metadata ranking & deduplication → budgeted selective VFS reads via `vfs.mjs` + `budget.mjs`) returning excerpts, deferred pointers and transparent heuristic metrics.
+3. **Memory Layers (ROM / RAM / SSD)**: `permissions.mjs` classifies hub paths into read-only protected **ROM** (`AGENTS.md`, `docs/security.md`, `docs/contracts.md`, configs, managed external items), ephemeral Git-ignored **RAM** (`.tmp/ram/<session>/` with configurable retention and cleanup), and persistent Git-tracked **SSD** (`memory/` Markdown notes via `memory.mjs`).
+4. **Model Assignment & Activation**: `model-config.mjs` resolves Single Model, Multi Model or Hybrid assignments from `settings.json` through `providers.json` tiers and tool-specific mappings; `sync.mjs` installs skills and converted agents into enabled AI tools without touching non-hub files.
+5. **Verification & Cross-Machine Sync**: `doctor.mjs` checks commands, dependencies, conflicts, external integrity, `settings.json`, model mappings and ROM/RAM/SSD health. Git sync (`repo.mjs`) stays fast-forward-only with secret scanning and never syncs `.tmp/ram/`.
 
 ## Hub Fields and Native AI Assistant Fields
 

@@ -12,6 +12,7 @@ import { startUpdates } from './updates.js';
 const VIEWS = [
   { id: 'graph', labelKey: 'ui.tab.graph', icon: 'graph', load: () => import('./views/graph.js') },
   { id: 'flow', labelKey: 'ui.tab.flow', icon: 'flow', load: () => import('./views/flow.js') },
+  { id: 'lab', labelKey: 'ui.tab.lab', icon: 'lab', load: () => import('./views/lab.js') },
   { id: 'catalog', labelKey: 'ui.tab.catalog', icon: 'catalog', load: () => import('./views/catalog.js') },
   { id: 'team', labelKey: 'ui.tab.teams', icon: 'team', load: () => import('./views/teams.js') },
   { id: 'create', labelKey: 'ui.tab.create', icon: 'create', load: () => import('./views/create.js') },
