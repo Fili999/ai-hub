@@ -40,7 +40,7 @@ if (cmd === 'layers') {
     romInt.status === 'verified'
       ? `verified (${romInt.checkedCount} files)`
       : romInt.status === 'incomplete'
-        ? `INCOMPLETE (${romInt.untracked.length} unverified)`
+        ? `INCOMPLETE (${romInt.untracked.length} unverified, ${romInt.unverifiable.length} unverifiable)`
         : romInt.status === 'tampered'
           ? `TAMPERED (${romInt.tampered.length} changed, ${romInt.missingFromDisk.length} missing)`
           : 'no-baseline';
@@ -66,7 +66,7 @@ if (cmd === 'rom') {
           : res.status === 'no-baseline'
             ? 'ℹ No ROM baseline recorded yet. Run "npm run memory -- rom baseline" to create one.'
             : res.status === 'incomplete'
-              ? `⚠ Integrity incomplete: ${res.untracked.length} unverified file(s) not in baseline: ${res.untracked.join(', ')}`
+              ? `⚠ Integrity incomplete: ${res.untracked.length} unverified (${res.untracked.join(', ') || 'none'}), ${res.unverifiable.length} unverifiable (${res.unverifiable.map((u) => `${u.relPath}:${u.reason}`).join(', ') || 'none'})`
               : `✖ Integrity failed (${res.baselineCorrupt ? 'corrupt baseline; ' : ''}tampered: ${res.tampered.map((x) => x.relPath).join(', ') || 'none'}; missing: ${res.missingFromDisk.join(', ') || 'none'})`;
       out(
         res,

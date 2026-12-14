@@ -15,7 +15,8 @@ import { tFor } from './i18n.mjs';
 
 export const MEMORY_DIR = 'memory';
 export const MEMORY_INDEX_PARTS = Object.freeze(['index', 'memoryindex.json']);
-export const MEMORY_INDEX_FORMAT = 2;
+export const MEMORY_INDEX_FORMAT = 3;
+export const MEMORY_INDEX_MAX_BYTES = 128 * 1024;
 const RACY_WINDOW_NS = 2_000_000_000n; // 2s safety window against same-size rapid edits on coarse-timestamp filesystems
 
 /** Note types and their folders (as they appear in Obsidian). */
@@ -224,13 +225,15 @@ function compactSummary(body) {
  *  - Steady-state unchanged notes older than the 2s racy window are reused with ZERO disk reads.
  *  - Racily fresh notes (modified/indexed within 2s, where same-size edits could share a timestamp tick)
  *    are verified by SHA-256 so same-size rapid edits never serve stale metadata.
+ *  - Fail-closed on oversized notes (> `maxBytes`, default 128 KB): refuses partial indexing so a secret
+ *    beyond the byte cap can never bypass `memorySecret()`, recording an explicit error in `problems`.
  *  - Never stores full note bodies or summary/keywords from files flagged by `memorySecret()`.
  */
-export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = {}) {
+export function ensureMemoryIndex(root, { force = false, nowMs = Date.now(), maxBytes = MEMORY_INDEX_MAX_BYTES } = {}) {
   const t = tFor(root);
   const dir = path.join(root, MEMORY_DIR);
   if (!fs.existsSync(dir)) {
-    return { entries: [], problems: [], stats: { total: 0, reused: 0, parsed: 0, hashVerified: 0, unreadable: 0, indexWritten: false } };
+    return { entries: [], problems: [], stats: { total: 0, reused: 0, parsed: 0, hashVerified: 0, unreadable: 0, oversized: 0, indexWritten: false } };
   }
 
   try {
@@ -239,14 +242,14 @@ export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = 
     return {
       entries: [],
       problems: [{ level: 'error', file: MEMORY_DIR, message: t('memory.problemUnsafeDir') }],
-      stats: { total: 0, reused: 0, parsed: 0, hashVerified: 0, unreadable: 0, indexWritten: false },
+      stats: { total: 0, reused: 0, parsed: 0, hashVerified: 0, unreadable: 0, oversized: 0, indexWritten: false },
     };
   }
 
   let prevDoc = null;
   if (!force) {
     try {
-      const raw = readFileSafe(root, [...MEMORY_INDEX_PARTS], { maxBytes: 2 * 1024 * 1024, t });
+      const raw = readFileSafe(root, [...MEMORY_INDEX_PARTS], { maxBytes: 2 * 1024 * 1024, truncate: false, t });
       const parsed = JSON.parse(raw.content);
       if (parsed?.format === MEMORY_INDEX_FORMAT && parsed.entries && typeof parsed.entries === 'object') prevDoc = parsed;
     } catch {
@@ -272,6 +275,7 @@ export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = 
   let parsed = 0;
   let hashVerified = 0;
   let unreadable = 0;
+  let oversized = 0;
   let changed = !prevDoc;
 
   for (const rel of files) {
@@ -293,9 +297,21 @@ export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = 
     const mtimeMs = Number(st.mtimeNs / 1_000_000n);
     const prev = prevEntries[file];
 
+    // Fail-closed: refuse partial indexing of notes exceeding maxBytes (prevents uninspected secret tails)
+    if (size > maxBytes) {
+      oversized++;
+      const prob = { level: 'error', file, message: t('memory.problemTooLarge', { file, size, max: maxBytes }) };
+      problems.push(prob);
+      const rec = { file, valid: false, oversized: true, size, mtimeMs, mtimeNs, ctimeNs, ino, problems: [prob] };
+      if (!prev || !prev.oversized || prev.size !== size || prev.mtimeNs !== mtimeNs) changed = true;
+      nextMap[file] = rec;
+      continue;
+    }
+
     const statMatches =
       !force &&
       Boolean(prev) &&
+      !prev.oversized &&
       prev.mtimeNs === mtimeNs &&
       prev.ctimeNs === ctimeNs &&
       prev.ino === ino &&
@@ -315,15 +331,31 @@ export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = 
       continue;
     }
 
-    let text;
+    let readRes;
     try {
-      text = readFileSafe(root, [MEMORY_DIR, ...rel.split('/')], { maxBytes: 128 * 1024, truncate: true, t }).content;
-    } catch {
-      unreadable++;
+      readRes = readFileSafe(root, [MEMORY_DIR, ...rel.split('/')], { maxBytes, truncate: false, t });
+    } catch (e) {
       changed = true;
-      problems.push({ level: 'warn', file, message: t('memory.problemUnreadable', { file }) });
+      if (e.code === 'EFBIG') {
+        oversized++;
+        const prob = { level: 'error', file, message: t('memory.problemTooLarge', { file, size, max: maxBytes }) };
+        problems.push(prob);
+        nextMap[file] = { file, valid: false, oversized: true, size, mtimeMs, mtimeNs, ctimeNs, ino, problems: [prob] };
+      } else {
+        unreadable++;
+        problems.push({ level: 'warn', file, message: t('memory.problemUnreadable', { file }) });
+      }
       continue;
     }
+    if (readRes.truncated) {
+      oversized++;
+      changed = true;
+      const prob = { level: 'error', file, message: t('memory.problemTooLarge', { file, size: readRes.size, max: maxBytes }) };
+      problems.push(prob);
+      nextMap[file] = { file, valid: false, oversized: true, size: readRes.size, mtimeMs, mtimeNs, ctimeNs, ino, problems: [prob] };
+      continue;
+    }
+    const text = readRes.content;
 
     const sha256 = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 
@@ -409,7 +441,7 @@ export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = 
     }
   }
 
-  return { entries, problems, stats: { total: entries.length, reused, parsed, hashVerified, unreadable, indexWritten } };
+  return { entries, problems, stats: { total: entries.length, reused, parsed, hashVerified, unreadable, oversized, indexWritten } };
 }
 
 /**

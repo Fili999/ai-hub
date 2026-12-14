@@ -366,6 +366,15 @@ function guardedStat(root, rp, t) {
   }
 }
 
+function guardedRamAccess(root, sessionId, opts) {
+  try {
+    return assertRamSessionAccess(root, sessionId, opts);
+  } catch (e) {
+    if (e instanceof UnsafePathError) throw new VfsError(e.message, 'EACCES');
+    throw e;
+  }
+}
+
 function makeDirEntry(vpath, name, extra = {}) {
   return {
     name,
@@ -391,7 +400,7 @@ export function ls(root, rawVpath = '/', { actor = 'agent', agent = null, recurs
     throw new VfsError(t('vfs.notFound', { path: resolved.vpath }), 'ENOENT');
   }
   if (resolved.mountPrefix === '/memory/ram' && resolved.tail.length >= 1) {
-    assertRamSessionAccess(root, resolved.tail[0], { actor, agent, t });
+    guardedRamAccess(root, resolved.tail[0], { actor, agent, t });
   }
 
   if (resolved.kind === 'virtual-dir') {
@@ -504,9 +513,9 @@ export function ls(root, rawVpath = '/', { actor = 'agent', agent = null, recurs
         let ramMeta = null;
         if (resolved.mountPrefix === '/memory/ram' && resolved.tail.length === 0 && ent.isDirectory()) {
           try {
-            ramMeta = assertRamSessionAccess(root, ent.name, { actor, agent, t });
+            ramMeta = guardedRamAccess(root, ent.name, { actor, agent, t });
           } catch (e) {
-            if (e instanceof PermissionError) continue;
+            if (e instanceof PermissionError || e instanceof VfsError) continue;
             throw e;
           }
         }
@@ -582,7 +591,7 @@ export function cat(root, rawVpath, { actor = 'agent', agent = null, startLine =
   if (resolved.kind === 'missing') throw new VfsError(t('vfs.notFound', { path: resolved.vpath }), 'ENOENT');
   if (resolved.type === 'dir' && resolved.kind !== 'physical') throw new VfsError(t('vfs.isDirectory', { path: resolved.vpath }), 'EISDIR');
   if (resolved.mountPrefix === '/memory/ram' && resolved.tail.length >= 1) {
-    assertRamSessionAccess(root, resolved.tail[0], { actor, agent, t });
+    guardedRamAccess(root, resolved.tail[0], { actor, agent, t });
   }
 
   if (resolved.kind === 'virtual-file') {
@@ -723,7 +732,7 @@ function collectFiles(root, startVpath, { actor = 'agent', agent = null, maxFile
   const start = resolveVPath(root, startVpath, { actor });
   if (start.kind === 'missing') return files;
   if (start.mountPrefix === '/memory/ram' && start.tail.length >= 1) {
-    assertRamSessionAccess(root, start.tail[0], { actor, agent, t: tFor(root) });
+    guardedRamAccess(root, start.tail[0], { actor, agent, t: tFor(root) });
   }
   if (start.kind === 'virtual-file' || (start.kind === 'physical' && guardedStat(root, start.relParts, tFor(root))?.stat.isFile())) {
     const single = ls(root, startVpath, { actor, agent }).entries[0];
@@ -1144,7 +1153,7 @@ export function tree(root, rawVpath = '/', { actor = 'agent', agent = null, maxD
   const start = resolveVPath(root, vpath, { actor, settings });
   if (start.kind === 'missing') throw new VfsError(t('vfs.notFound', { path: vpath }), 'ENOENT');
   if (start.mountPrefix === '/memory/ram' && start.tail.length >= 1) {
-    assertRamSessionAccess(root, start.tail[0], { actor, agent, t });
+    guardedRamAccess(root, start.tail[0], { actor, agent, t });
   }
 
   const counts = { dirs: 0, files: 0, truncated: false };

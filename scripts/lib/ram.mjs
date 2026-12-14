@@ -87,14 +87,18 @@ function normalizeAllowedAgents(list) {
 /**
  * Checks whether `{ actor, agent }` may access a RAM session according to its visibility (`shared` | `private`),
  * `ownerAgent`, and `allowedAgents`.
- * Cooperative logical isolation: users always have full access; foreign or unidentified agents cannot access private sessions.
- * When `requireOwner` is true (e.g. session deletion or ACL changes), only `user` or `ownerAgent` is permitted.
+ * FAIL-CLOSED for agents: missing, incomplete, or invalid metadata (`visibility` not explicitly `'shared'` or `'private'`,
+ * or `metaValid === false`) ALWAYS denies agent access. Users always retain access for inspection and recovery.
  */
 export function canAccessRamSession(meta, { actor = 'agent', agent = null, requireOwner = false } = {}) {
   if (actor === 'user') return true;
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+  if (meta.metaValid === false) return false;
+  if (!RAM_VISIBILITIES.includes(meta.visibility)) return false;
+
   const caller = normAgentName(agent);
-  const owner = normAgentName(meta?.ownerAgent || meta?.agent);
-  const vis = RAM_VISIBILITIES.includes(meta?.visibility) ? meta.visibility : 'shared';
+  const owner = normAgentName(meta.ownerAgent || meta.agent);
+  const vis = meta.visibility;
 
   if (requireOwner) {
     if (owner) return Boolean(caller && caller === owner);
@@ -103,19 +107,68 @@ export function canAccessRamSession(meta, { actor = 'agent', agent = null, requi
   if (vis !== 'private') return true;
   if (!caller) return false;
   if (owner && caller === owner) return true;
-  const allowed = normalizeAllowedAgents(meta?.allowedAgents);
+  const allowed = normalizeAllowedAgents(meta.allowedAgents);
   return allowed.includes(caller);
 }
 
-/** Reads session metadata and throws PermissionError (RAM_PRIVATE) if `{ actor, agent }` cannot access it. */
+/**
+ * Reads and validates `_meta.json` for a RAM session without silently falling back to `{}` on errors.
+ * Propagates `UnsafePathError` (symlinks/traversal). Returns `{ ok, exists, reason, meta }`.
+ */
+export function readMetaResult(root, sessionId, t = tFor(root)) {
+  const sessStat = safeStat(root, [...RAM_PARTS, sessionId], { t });
+  if (!sessStat) return { ok: false, exists: false, reason: 'missing-session', meta: {} };
+  if (!sessStat.stat.isDirectory()) return { ok: false, exists: true, reason: 'unreadable', meta: {} };
+
+  let raw;
+  try {
+    raw = readFileSafe(root, [...RAM_PARTS, sessionId, RAM_META_FILE], { maxBytes: 64 * 1024, truncate: false, t });
+  } catch (e) {
+    if (e.code === 'ENOENT') return { ok: false, exists: true, reason: 'missing', meta: {} };
+    if (e.code === 'EFBIG') return { ok: false, exists: true, reason: 'unreadable', meta: {} };
+    if (e instanceof UnsafePathError) throw e;
+    return { ok: false, exists: true, reason: 'unreadable', meta: {} };
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.content);
+  } catch {
+    return { ok: false, exists: true, reason: 'malformed', meta: {} };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, exists: true, reason: 'malformed', meta: {} };
+  }
+  const hasValidVersion = parsed.version === 1;
+  const hasMatchingId = typeof parsed.sessionId === 'string' && parsed.sessionId === sessionId;
+  const hasValidVisibility = RAM_VISIBILITIES.includes(parsed.visibility);
+  const hasValidAllowed = parsed.allowedAgents === undefined || Array.isArray(parsed.allowedAgents);
+  if (!hasValidVersion || !hasMatchingId || !hasValidVisibility || !hasValidAllowed) {
+    return { ok: false, exists: true, reason: 'incomplete', meta: parsed };
+  }
+  return { ok: true, exists: true, reason: null, meta: parsed };
+}
+
+/**
+ * Verifies session metadata and enforces fail-closed agent access control.
+ * - Users always retain inspection/recovery access even when `_meta.json` is missing or corrupt.
+ * - Agents are denied with `PermissionError('RAM_META_UNVERIFIABLE')` if an existing session has missing,
+ *   unreadable, malformed, or incomplete metadata, and `PermissionError('RAM_PRIVATE')` if unauthorized.
+ */
 export function assertRamSessionAccess(root, sessionId, { actor = 'agent', agent = null, requireOwner = false, t = tFor(root) } = {}) {
-  const meta = readMeta(root, sessionId, t);
-  if (actor === 'user') return meta;
-  if (!canAccessRamSession(meta, { actor, agent, requireOwner })) {
+  const res = readMetaResult(root, sessionId, t);
+  if (actor === 'user') return res.meta;
+  if (!res.exists) return {};
+  if (!res.ok) {
+    throw new PermissionError(t('permissions.ramMetaUnverifiable', { session: sessionId, reason: res.reason }), 'RAM_META_UNVERIFIABLE');
+  }
+  if (!canAccessRamSession(res.meta, { actor, agent, requireOwner })) {
     throw new PermissionError(t(requireOwner ? 'permissions.ramOwnerOnly' : 'permissions.ramPrivate', { session: sessionId }), 'RAM_PRIVATE');
   }
-  return meta;
+  return res.meta;
 }
+
+const guardedAccess = (root, sessionId, opts) => guarded(() => assertRamSessionAccess(root, sessionId, opts));
 
 /** Ensures only `user` or the session owner can mutate `visibility`, `ownerAgent`, or `allowedAgents` on an existing session. */
 function assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent, sessionId, t }) {
@@ -129,9 +182,7 @@ function assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents
 
 function readMeta(root, sessionId, t) {
   try {
-    const r = readFileSafe(root, [...RAM_PARTS, sessionId, RAM_META_FILE], { maxBytes: 32 * 1024, t });
-    const parsed = JSON.parse(r.content);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return readMetaResult(root, sessionId, t).meta;
   } catch {
     return {};
   }
@@ -234,7 +285,7 @@ export function createRamSession(
   }
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    const prev = assertRamSessionAccess(root, id, { actor, agent: effectiveCaller, t });
+    const prev = guardedAccess(root, id, { actor, agent: effectiveCaller, t });
     assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent: effectiveCaller, sessionId: id, t });
   }
   guarded(() => safeDir(root, [...RAM_PARTS, id], { create: true, t }));
@@ -283,8 +334,15 @@ export function listRamSessions(root, { retentionHours = null, now = new Date(),
     } catch {
       continue;
     }
-    const meta = readMeta(root, ent.name, t);
-    if (!canAccessRamSession(meta, { actor, agent })) continue;
+    let metaRes;
+    try {
+      metaRes = readMetaResult(root, ent.name, t);
+    } catch {
+      continue;
+    }
+    if (!metaRes.ok && actor !== 'user') continue;
+    const meta = metaRes.meta;
+    if (metaRes.ok && !canAccessRamSession(meta, { actor, agent })) continue;
     const entries = listSessionEntries(sessionDir);
     const bytes = entries.reduce((s, e) => s + e.size, 0);
     const latestEntryMs = entries.reduce((m, e) => Math.max(m, e.mtimeMs), 0);
@@ -295,11 +353,13 @@ export function listRamSessions(root, { retentionHours = null, now = new Date(),
     const questions = Array.isArray(meta.questions) ? meta.questions : [];
     const events = Array.isArray(meta.events) ? meta.events : [];
     const openQuestionsCount = questions.filter((q) => q.status === 'open').length;
-    const visibility = RAM_VISIBILITIES.includes(meta.visibility) ? meta.visibility : 'shared';
+    const visibility = metaRes.ok && RAM_VISIBILITIES.includes(meta.visibility) ? meta.visibility : 'unverified';
     sessions.push({
       sessionId: ent.name,
       vpath: `/memory/ram/${ent.name}`,
       relPath: `${RAM_REL_DIR}/${ent.name}`,
+      metaValid: metaRes.ok,
+      metaError: metaRes.ok ? null : metaRes.reason,
       task: meta.task ?? '',
       agent: meta.agent ?? '',
       ownerAgent: meta.ownerAgent || normAgentName(meta.agent),
@@ -360,7 +420,7 @@ export function writeRamEntry(
   }
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    const prev = assertRamSessionAccess(root, id, { actor, agent, t });
+    const prev = guardedAccess(root, id, { actor, agent, t });
     assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent, sessionId: id, t });
   }
   const text = String(content ?? '').replace(/\r\n/g, '\n');
@@ -426,7 +486,7 @@ export function appendRamEntry(
   const parts = checkEntryParts(entryPath, t);
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    const prev = assertRamSessionAccess(root, id, { actor, agent, t });
+    const prev = guardedAccess(root, id, { actor, agent, t });
     assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent, sessionId: id, t });
   }
   const text = String(content ?? '').replace(/\r\n/g, '\n');
@@ -489,7 +549,7 @@ export function readRamEntry(
 ) {
   const t = tFor(root);
   const id = checkSessionId(sessionId, t);
-  assertRamSessionAccess(root, id, { actor, agent, t });
+  guardedAccess(root, id, { actor, agent, t });
   const parts = checkEntryParts(entryPath, t);
   let r;
   try {
@@ -557,7 +617,7 @@ export function cleanupRam(
   if (targetId && actor !== 'user') {
     const targetStat = guarded(() => safeStat(root, [...RAM_PARTS, targetId], { t }));
     if (targetStat) {
-      assertRamSessionAccess(root, targetId, { actor, agent, requireOwner: true, t });
+      guardedAccess(root, targetId, { actor, agent, requireOwner: true, t });
     }
   }
 
@@ -567,10 +627,10 @@ export function cleanupRam(
   let freedBytes = 0;
 
   for (const s of sessions) {
-    const allowedToDelete = actor === 'user' || canAccessRamSession(s, { actor, agent, requireOwner: true });
+    const allowedToDelete = actor === 'user' || (s.metaValid !== false && canAccessRamSession(s, { actor, agent, requireOwner: true }));
     const shouldRemove = allowedToDelete && (all ? true : targetId ? s.sessionId === targetId : s.expired);
     if (!shouldRemove) {
-      if (actor === 'user' || canAccessRamSession(s, { actor, agent })) kept.push(s.sessionId);
+      if (actor === 'user' || (s.metaValid !== false && canAccessRamSession(s, { actor, agent }))) kept.push(s.sessionId);
       continue;
     }
     const targetRel = `${RAM_REL_DIR}/${s.sessionId}`;
@@ -705,7 +765,7 @@ export function updateRamStatus(
   }
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    const prev = assertRamSessionAccess(root, id, { actor, agent: effectiveCaller, t });
+    const prev = guardedAccess(root, id, { actor, agent: effectiveCaller, t });
     assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent: effectiveCaller, sessionId: id, t });
   }
   rejectSecretsInFields([task, currentStep, agent, project, model], t);
@@ -770,7 +830,7 @@ export function askRamQuestion(
   }
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    const prevCheck = assertRamSessionAccess(root, id, { actor, agent: effectiveCaller, t });
+    const prevCheck = guardedAccess(root, id, { actor, agent: effectiveCaller, t });
     assertPolicyChangeAllowed(prevCheck, { visibility, ownerAgent, allowedAgents, actor, agent: effectiveCaller, sessionId: id, t });
   }
   const qText = String(text ?? '').replace(/\r\n/g, '\n').trim();
@@ -839,7 +899,7 @@ export function answerRamQuestion(
   const t = tFor(root);
   const s = assertRamEnabled(root, settings, t);
   const id = checkSessionId(sessionId, t);
-  const prev = assertRamSessionAccess(root, id, { actor, agent, t });
+  const prev = guardedAccess(root, id, { actor, agent, t });
   const qid = String(questionId ?? '').trim();
   const ans = String(answerText ?? '').replace(/\r\n/g, '\n').trim();
   if (!ans) throw new RamError(t('ram.emptyAnswer'));
@@ -879,7 +939,7 @@ export function listRamQuestions(root, { sessionId = null, includeAnswered = fal
   if (sessionId && actor !== 'user') {
     const id = checkSessionId(sessionId, t);
     const stat = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
-    if (stat) assertRamSessionAccess(root, id, { actor, agent, t });
+    if (stat) guardedAccess(root, id, { actor, agent, t });
   }
   const sessions = listRamSessions(root, { now, actor, agent });
   const out = [];

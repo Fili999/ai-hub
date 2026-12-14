@@ -21,7 +21,9 @@ import { listFiles } from './util.mjs';
 import { tFor } from './i18n.mjs';
 
 export const ROM_BASELINE_PARTS = Object.freeze(['.cache', 'rom-baseline.json']);
-const ROM_MAX_HASH_BYTES = 1024 * 1024;
+export const ROM_BASELINE_VERSION = 2;
+export const ROM_MAX_HASH_BYTES = 1024 * 1024;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const isOsReadOnly = (st) => (st.mode & 0o222) === 0;
 
@@ -35,76 +37,181 @@ function canonicalBaselineHash({ version, recordedAt, files }) {
 }
 
 /**
- * Returns every existing locked ROM file relative path:
- * - core policy files (`ROM_POLICY_FILES`: AGENTS.md, docs/security.md, docs/contracts.md, …)
- * - all regular non-symlink files inside `ROM_POLICY_DIRS` (`workflows/`, `templates/`)
+ * Strictly validates a ROM baseline document (fail-closed):
+ * requires supported version, valid recordedAt timestamp, mandatory valid manifestSha256,
+ * valid `files` map schema, and matching canonical self-checksum.
  */
-export function listRomLockedRelPaths(root, t = tFor(root)) {
-  const set = new Set();
-  for (const rel of ROM_POLICY_FILES) {
-    try {
-      const info = safeStat(root, rel.split('/'), { t });
-      if (info && info.stat.isFile()) set.add(rel);
-    } catch {
-      /* unsafe/symlinked file reported separately by inspectFileList */
+function validateBaselineDoc(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, reason: 'malformed-object' };
+  if (parsed.version !== ROM_BASELINE_VERSION) return { ok: false, reason: 'unsupported-version' };
+  if (typeof parsed.recordedAt !== 'string' || Number.isNaN(Date.parse(parsed.recordedAt))) return { ok: false, reason: 'invalid-timestamp' };
+  if (typeof parsed.manifestSha256 !== 'string' || !SHA256_HEX_RE.test(parsed.manifestSha256)) return { ok: false, reason: 'missing-checksum' };
+  if (!parsed.files || typeof parsed.files !== 'object' || Array.isArray(parsed.files)) return { ok: false, reason: 'invalid-files-schema' };
+  for (const [rel, rec] of Object.entries(parsed.files)) {
+    if (typeof rel !== 'string' || !rel || rel.includes('..') || rel.includes('\\') || path.isAbsolute(rel)) {
+      return { ok: false, reason: 'invalid-file-path' };
     }
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return { ok: false, reason: 'invalid-file-entry' };
+    if (typeof rec.sha256 !== 'string' || !SHA256_HEX_RE.test(rec.sha256)) return { ok: false, reason: 'invalid-file-sha256' };
+    if (typeof rec.size !== 'number' || !Number.isInteger(rec.size) || rec.size < 0) return { ok: false, reason: 'invalid-file-size' };
   }
-  for (const dirRel of ROM_POLICY_DIRS) {
-    try {
-      const info = safeStat(root, dirRel.split('/'), { t });
-      if (!info || !info.stat.isDirectory()) continue;
-      for (const f of listFiles(info.path, { maxDepth: 6, maxFiles: 2000 })) {
-        const full = path.join(info.path, f);
-        try {
-          const st = fs.lstatSync(full);
-          if (!st.isSymbolicLink() && st.isFile()) set.add(`${dirRel}/${f}`);
-        } catch {
-          /* ignore transient file */
-        }
-      }
-    } catch {
-      /* unsafe dir reported by inspectDirGroup */
-    }
-  }
-  return [...set].sort();
+  if (parsed.manifestSha256 !== canonicalBaselineHash(parsed)) return { ok: false, reason: 'checksum-mismatch' };
+  return { ok: true, reason: null };
 }
 
-function hashRomPolicies(root, t) {
+/**
+ * Collects all existing locked ROM file candidates across `ROM_POLICY_FILES` and `ROM_POLICY_DIRS`
+ * (`workflows/`, `templates/`), also surfacing unsafe/symlinked/unreadable directory entries in `unverifiable`.
+ */
+function collectRomLockedCandidates(root, t) {
+  const safeSet = new Set();
+  const unverifiable = [];
+  const seenUnverifiable = new Set();
+  const addUnverifiable = (relPath, reason, message, size = null) => {
+    if (seenUnverifiable.has(relPath)) return;
+    seenUnverifiable.add(relPath);
+    unverifiable.push({ relPath, reason, message, size });
+  };
+
+  for (const rel of ROM_POLICY_FILES) {
+    const abs = path.join(root, ...rel.split('/'));
+    let rawSt;
+    try {
+      rawSt = fs.lstatSync(abs);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      addUnverifiable(rel, 'unreadable', e.message);
+      continue;
+    }
+    try {
+      const info = safeStat(root, rel.split('/'), { t });
+      if (info && info.stat.isFile()) safeSet.add(rel);
+      else if (rawSt) addUnverifiable(rel, 'unsafe-path', `ROM entry "${rel}" is not a regular file.`);
+    } catch (e) {
+      addUnverifiable(rel, 'unsafe-path', e.message);
+    }
+  }
+
+  const walkDir = (dirRel, absDir, depth = 0) => {
+    if (depth > 6) return;
+    let ents;
+    try {
+      ents = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch (e) {
+      addUnverifiable(dirRel, 'unreadable', e.message);
+      return;
+    }
+    for (const ent of ents) {
+      if (ent.name === '.DS_Store' || ent.name === 'Thumbs.db') continue;
+      const childRel = `${dirRel}/${ent.name}`;
+      const childAbs = path.join(absDir, ent.name);
+      if (ent.isSymbolicLink()) {
+        addUnverifiable(childRel, 'unsafe-path', `Symlink inside ROM directory: ${childRel}`);
+        continue;
+      }
+      let st;
+      try {
+        st = fs.lstatSync(childAbs);
+      } catch (e) {
+        addUnverifiable(childRel, 'unreadable', e.message);
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        addUnverifiable(childRel, 'unsafe-path', `Symlink inside ROM directory: ${childRel}`);
+      } else if (st.isDirectory()) {
+        walkDir(childRel, childAbs, depth + 1);
+      } else if (st.isFile()) {
+        safeSet.add(childRel);
+      }
+    }
+  };
+
+  for (const dirRel of ROM_POLICY_DIRS) {
+    const absDir = path.join(root, ...dirRel.split('/'));
+    try {
+      fs.lstatSync(absDir);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      addUnverifiable(dirRel, 'unreadable', e.message);
+      continue;
+    }
+    try {
+      const info = safeStat(root, dirRel.split('/'), { t });
+      if (!info || !info.stat.isDirectory()) {
+        addUnverifiable(dirRel, 'unsafe-path', `ROM directory "${dirRel}" is not a real directory.`);
+        continue;
+      }
+      walkDir(dirRel, info.path, 0);
+    } catch (e) {
+      addUnverifiable(dirRel, 'unsafe-path', e.message);
+    }
+  }
+
+  return { relPaths: [...safeSet].sort(), unverifiable };
+}
+
+/**
+ * Returns every existing regular locked ROM file relative path (`ROM_POLICY_FILES` + `workflows/` + `templates/`).
+ */
+export function listRomLockedRelPaths(root, t = tFor(root)) {
+  return collectRomLockedCandidates(root, t).relPaths;
+}
+
+function hashRomPolicies(root, t, { maxBytes = ROM_MAX_HASH_BYTES } = {}) {
+  const { relPaths, unverifiable } = collectRomLockedCandidates(root, t);
   const entries = [];
-  for (const rel of listRomLockedRelPaths(root, t)) {
+  for (const rel of relPaths) {
     const parts = rel.split('/');
     let info;
     try {
       info = safeStat(root, parts, { t });
-    } catch {
+    } catch (e) {
+      unverifiable.push({ relPath: rel, reason: 'unsafe-path', message: e.message, size: null });
       continue;
     }
     if (!info || !info.stat.isFile()) continue;
+    if (info.stat.size > maxBytes) {
+      unverifiable.push({
+        relPath: rel,
+        reason: 'oversized',
+        message: t('rom.unverifiableOversized', { file: rel, size: info.stat.size, max: maxBytes }),
+        size: info.stat.size,
+      });
+      continue;
+    }
     try {
-      const r = readFileSafe(root, parts, { maxBytes: ROM_MAX_HASH_BYTES, truncate: false, t });
+      const r = readFileSafe(root, parts, { maxBytes, truncate: false, t });
       entries.push({
         relPath: rel,
         size: info.stat.size,
         osReadOnly: isOsReadOnly(info.stat),
         sha256: sha256Text(r.content),
       });
-    } catch {
-      /* skip oversized or unreadable file; inspectFileList reports stat warnings */
+    } catch (e) {
+      unverifiable.push({
+        relPath: rel,
+        reason: e.code === 'EFBIG' ? 'oversized' : 'unreadable',
+        message: e.message,
+        size: info.stat.size,
+      });
     }
   }
-  return entries;
+  return { entries, unverifiable };
 }
 
 /**
  * Records a local SHA-256 baseline for all locked ROM files (policies, workflows/, templates/)
- * in `.cache/rom-baseline.json` (outside `.tmp/` scratch space) with a self-integrity digest.
- * Note: detects accidental or out-of-band modifications; does not constitute kernel/OS isolation against hostile same-UID processes.
+ * in `.cache/rom-baseline.json` (outside `.tmp/` scratch space) with a mandatory self-integrity digest.
+ * Fail-closed: refuses to record a partial baseline if any locked ROM file is unreadable, oversized, or unsafe.
  */
-export function recordRomBaseline(root, { now = new Date(), lockBaseline = null } = {}) {
+export function recordRomBaseline(root, { now = new Date(), lockBaseline = null, maxBytes = ROM_MAX_HASH_BYTES } = {}) {
   const t = tFor(root);
-  const hashed = hashRomPolicies(root, t);
+  const { entries: hashed, unverifiable } = hashRomPolicies(root, t, { maxBytes });
+  if (unverifiable.length > 0) {
+    throw new Error(t('rom.baselineRefusedUnverifiable', { files: unverifiable.map((u) => `${u.relPath} (${u.reason})`).join(', ') }));
+  }
   const files = Object.fromEntries(hashed.map((e) => [e.relPath, { sha256: e.sha256, size: e.size }]));
-  const base = { version: 2, recordedAt: now.toISOString(), files };
+  const base = { version: ROM_BASELINE_VERSION, recordedAt: now.toISOString(), files };
   const doc = { ...base, manifestSha256: canonicalBaselineHash(base) };
 
   // If the baseline file is currently OS-locked (0444), unlock it briefly for this authorized update.
@@ -132,17 +239,18 @@ export function recordRomBaseline(root, { now = new Date(), lockBaseline = null 
  * Verifies all locked ROM files (policies + workflows/ + templates/) against `.cache/rom-baseline.json`
  * and inspects OS read-only bits.
  * Status is strictly:
- *   - 'no-baseline' : no baseline recorded yet (verified=false)
- *   - 'tampered'    : corrupt baseline, modified file, or missing baseline file (verified=false, ok=false)
- *   - 'incomplete'  : new untracked ROM files exist that are not yet in the baseline (verified=false, ok=false)
- *   - 'verified'    : baseline valid and every locked ROM file matches SHA-256 with zero untracked/missing files (verified=true, ok=true)
+ *   - 'tampered'    : corrupt/unsigned/unsupported baseline, modified file, or missing baseline file (verified=false, ok=false)
+ *   - 'incomplete'  : unverifiable ROM files (oversized/unreadable/unsafe) OR untracked ROM files not in baseline (verified=false, ok=false)
+ *   - 'no-baseline' : no baseline recorded yet and zero unverifiable ROM files (verified=false, ok=false)
+ *   - 'verified'    : baseline valid and EVERY locked ROM file verified with zero tampered/missing/untracked/unverifiable files (verified=true, ok=true)
  */
-export function verifyRomIntegrity(root) {
+export function verifyRomIntegrity(root, { maxBytes = ROM_MAX_HASH_BYTES } = {}) {
   const t = tFor(root);
-  const live = hashRomPolicies(root, t);
+  const { entries: live, unverifiable } = hashRomPolicies(root, t, { maxBytes });
   let baseline = null;
   let baselinePresent = false;
   let baselineCorrupt = false;
+  let baselineCorruptReason = null;
   let baselineOsReadOnly = false;
 
   const baseInfo = (() => {
@@ -151,6 +259,7 @@ export function verifyRomIntegrity(root) {
     } catch {
       baselinePresent = true;
       baselineCorrupt = true;
+      baselineCorruptReason = 'unsafe-baseline-path';
       return null;
     }
   })();
@@ -159,22 +268,28 @@ export function verifyRomIntegrity(root) {
     baselinePresent = true;
     baselineOsReadOnly = isOsReadOnly(baseInfo.stat);
     try {
-      const raw = readFileSafe(root, [...ROM_BASELINE_PARTS], { maxBytes: 512 * 1024, t });
+      const raw = readFileSafe(root, [...ROM_BASELINE_PARTS], { maxBytes: 512 * 1024, truncate: false, t });
       const parsed = JSON.parse(raw.content);
-      if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
+      const check = validateBaselineDoc(parsed);
+      if (!check.ok) {
         baselineCorrupt = true;
-      } else if (parsed.manifestSha256 && parsed.manifestSha256 !== canonicalBaselineHash(parsed)) {
-        baselineCorrupt = true;
+        baselineCorruptReason = check.reason;
       } else {
         baseline = parsed;
       }
     } catch {
       baselineCorrupt = true;
+      baselineCorruptReason = 'unreadable-or-malformed';
     }
+  } else if (baseInfo) {
+    baselinePresent = true;
+    baselineCorrupt = true;
+    baselineCorruptReason = 'not-a-file';
   }
 
   const baselineFiles = baseline?.files ?? {};
   const liveByPath = new Map(live.map((e) => [e.relPath, e]));
+  const unverifiableSet = new Set(unverifiable.map((u) => u.relPath));
   const tampered = [];
   const missingFromDisk = [];
   const untracked = [];
@@ -199,20 +314,35 @@ export function verifyRomIntegrity(root) {
     files.push({ ...e, status });
   }
 
+  for (const u of unverifiable) {
+    files.push({
+      relPath: u.relPath,
+      size: u.size,
+      osReadOnly: false,
+      sha256: null,
+      status: 'unverifiable',
+      reason: u.reason,
+      message: u.message,
+    });
+  }
+
   if (baseline && !baselineCorrupt) {
     for (const rel of Object.keys(baselineFiles)) {
-      if (!liveByPath.has(rel)) missingFromDisk.push(rel);
+      if (!liveByPath.has(rel) && !unverifiableSet.has(rel)) missingFromDisk.push(rel);
     }
   }
 
   const osLockedCount = live.filter((e) => e.osReadOnly).length;
+  const osTotalCount = live.length + unverifiable.length;
   const status = baselineCorrupt || tampered.length > 0 || missingFromDisk.length > 0
     ? 'tampered'
-    : !baselinePresent
-      ? 'no-baseline'
-      : untracked.length > 0
-        ? 'incomplete'
-        : 'verified';
+    : unverifiable.length > 0
+      ? 'incomplete'
+      : !baselinePresent
+        ? 'no-baseline'
+        : untracked.length > 0
+          ? 'incomplete'
+          : 'verified';
 
   return {
     status,
@@ -220,16 +350,18 @@ export function verifyRomIntegrity(root) {
     ok: status === 'verified',
     baselineRecorded: Boolean(baseline && !baselineCorrupt),
     baselineCorrupt,
+    baselineCorruptReason,
     baselineOsReadOnly,
     baselinePath: ROM_BASELINE_PARTS.join('/'),
     recordedAt: baseline?.recordedAt ?? null,
     checkedCount: live.length,
     osLockedCount,
-    osTotalCount: live.length,
-    osLocked: live.length > 0 && osLockedCount === live.length,
+    osTotalCount,
+    osLocked: osTotalCount > 0 && unverifiable.length === 0 && osLockedCount === osTotalCount,
     tampered,
     missingFromDisk,
     untracked,
+    unverifiable,
     files,
     enforcementLayers: ['vfs-policy', 'os-readonly-opt-in', 'sha256-tamper-detection'],
     limitation: t('rom.enforcementLimitation'),
@@ -390,6 +522,14 @@ export function inspectRom(root, settings = readSettings(root)) {
       layer: LAYERS.ROM,
       file: rel,
       message: t('rom.untrackedWarning', { file: rel }),
+    });
+  }
+  for (const u of integrity.unverifiable) {
+    warnings.push({
+      level: 'error',
+      layer: LAYERS.ROM,
+      file: u.relPath,
+      message: t('rom.unverifiableWarning', { file: u.relPath, reason: u.reason }),
     });
   }
 
