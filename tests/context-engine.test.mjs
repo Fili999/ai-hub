@@ -7,7 +7,7 @@ import path from 'node:path';
 import { REPO, cleanupAfter, makeHub, run, write } from './helpers.mjs';
 import { contextBudgetPolicy } from '../scripts/lib/budget.mjs';
 import { buildContextPlan, extractRelevantExcerpt } from '../scripts/lib/context.mjs';
-import { MEMORY_INDEX_PARTS, addNote, ensureMemoryIndex, searchMemoryIndex } from '../scripts/lib/memory.mjs';
+import { MEMORY_INDEX_MAX_BYTES, MEMORY_INDEX_PARTS, addNote, ensureMemoryIndex, searchMemoryIndex } from '../scripts/lib/memory.mjs';
 import { writeRamEntry } from '../scripts/lib/ram.mjs';
 
 cleanupAfter();
@@ -238,4 +238,21 @@ test('SSD index reliability: rapid same-size edit, steady-state zero-read, delet
       fs.chmodSync(lockedNote, 0o644);
     }
   }
+});
+
+test('SSD index oversized note (P4): refuses partial indexing so secrets past the size cap are never missed', () => {
+  const root = makeHub();
+  const hiddenSecret = `ghp_${'q'.repeat(36)}`;
+  const padding = 'Normal architecture text line.\n'.repeat(Math.ceil((MEMORY_INDEX_MAX_BYTES + 2048) / 31));
+  const giantNote = `---\ntype: lesson\ntitle: "Oversized note with trailing secret"\ndate: 2026-12-14\ntags: [giant]\n---\n\n# Oversized\n\n${padding}\nTrailing secret: ${hiddenSecret}\n`;
+  assert.ok(Buffer.byteLength(giantNote, 'utf8') > MEMORY_INDEX_MAX_BYTES);
+  write(root, 'memory/lessons/2026-12-14-giant.md', giantNote);
+
+  const res = ensureMemoryIndex(root);
+  assert.equal(res.stats.oversized, 1, 'counted as oversized');
+  assert.equal(res.entries.some((e) => e.file.endsWith('giant.md')), false, 'refused from index entries (no partial indexing)');
+  assert.equal(searchMemoryIndex(res.entries, 'Oversized').length, 0, 'not searchable while oversized/unverified');
+  assert.ok(res.problems.some((p) => p.level === 'error' && /giant\.md/.test(p.file)), 'explicit error reported in problems');
+  const idxRaw = fs.readFileSync(path.join(root, ...MEMORY_INDEX_PARTS), 'utf8');
+  assert.equal(idxRaw.includes(hiddenSecret), false, 'secret past 128 KB never enters index');
 });

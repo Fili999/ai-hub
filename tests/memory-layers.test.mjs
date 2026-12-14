@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { REPO, cleanupAfter, linkDir, makeHub, mktmp, run, write } from './helpers.mjs';
+import { REPO, cleanupAfter, linkDir, linkFile, makeHub, mktmp, run, write } from './helpers.mjs';
 import {
   RamError,
   answerRamQuestion,
@@ -19,6 +19,7 @@ import {
 } from '../scripts/lib/ram.mjs';
 import {
   ROM_BASELINE_PARTS,
+  ROM_MAX_HASH_BYTES,
   inspectMemoryArchitecture,
   lockRomFiles,
   memoryArchitectureProblems,
@@ -27,7 +28,7 @@ import {
   verifyRomIntegrity,
 } from '../scripts/lib/memory-manager.mjs';
 import { PermissionError } from '../scripts/lib/permissions.mjs';
-import { append as vfsAppend, cat as vfsCat, write as vfsWrite } from '../scripts/lib/vfs.mjs';
+import { append as vfsAppend, cat as vfsCat, grep as vfsGrep, ls as vfsLs, tree as vfsTree, write as vfsWrite } from '../scripts/lib/vfs.mjs';
 import { writeSettings } from '../scripts/lib/settings.mjs';
 import { addNote, readNotes } from '../scripts/lib/memory.mjs';
 
@@ -309,4 +310,171 @@ test('RAM private access control: updateRamStatus, askRamQuestion, answerRamQues
   assert.equal(run('memory.mjs', ['ram', 'answer', '--session', 'priv-ops', '--id', qid, '--as-agent', 'planner', '--answer', 'Yes'], { root }).code, 0);
   assert.equal(run('memory.mjs', ['ram', 'cleanup', '--session', 'priv-ops', '--as-agent', 'planner', '--json'], { root }).code, 0);
   assert.equal(listRamSessions(root).length, 0);
+});
+
+test('RAM fail-closed metadata (P1): deleted, malformed, or incomplete _meta.json blocks agents while preserving user recovery', () => {
+  const root = makeHub();
+  writeRamEntry(root, 'priv-fc', 'secret-plan.md', 'Sensitive marker FAILCLOSED_7741.\n', {
+    agent: 'planner',
+    visibility: 'private',
+    actor: 'user',
+  });
+  const metaAbs = path.join(root, '.tmp', 'ram', 'priv-fc', '_meta.json');
+  assert.equal(fs.existsSync(metaAbs), true);
+
+  const assertAgentBlockedFailClosed = (label) => {
+    for (const caller of ['tester', 'planner', null]) {
+      assert.throws(
+        () => readRamEntry(root, 'priv-fc', 'secret-plan.md', { actor: 'agent', agent: caller }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: readRamEntry denied for ${caller}`,
+      );
+      assert.throws(
+        () => vfsCat(root, '/memory/ram/priv-fc/secret-plan.md', { actor: 'agent', agent: caller }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: vfsCat denied for ${caller}`,
+      );
+      assert.throws(
+        () => vfsLs(root, '/memory/ram/priv-fc', { actor: 'agent', agent: caller }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: vfsLs denied for ${caller}`,
+      );
+      assert.throws(
+        () => vfsTree(root, '/memory/ram/priv-fc', { actor: 'agent', agent: caller }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: vfsTree denied for ${caller}`,
+      );
+      assert.throws(
+        () => updateRamStatus(root, 'priv-fc', { actor: 'agent', callerAgent: caller, status: 'done' }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: updateRamStatus denied for ${caller}`,
+      );
+      assert.throws(
+        () => askRamQuestion(root, 'priv-fc', { actor: 'agent', callerAgent: caller, text: 'Probe?' }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: askRamQuestion denied for ${caller}`,
+      );
+      assert.throws(
+        () => cleanupRam(root, { sessionId: 'priv-fc', actor: 'agent', agent: caller }),
+        (e) => e instanceof PermissionError && e.code === 'RAM_META_UNVERIFIABLE',
+        `${label}: cleanupRam denied for ${caller}`,
+      );
+    }
+    assert.equal(listRamSessions(root, { actor: 'agent', agent: 'tester' }).length, 0, `${label}: hidden from agent listRamSessions`);
+    assert.equal(vfsGrep(root, 'FAILCLOSED_7741', '/', { actor: 'agent', agent: 'tester' }).matches.length, 0, `${label}: zero grep leakage`);
+    assert.equal(run('fs.mjs', ['cat', '/memory/ram/priv-fc/secret-plan.md', '--as-agent', 'tester'], { root }).code, 3);
+    assert.equal(run('memory.mjs', ['ram', 'read', '--session', 'priv-fc', '--file', 'secret-plan.md', '--as-agent', 'tester'], { root }).code, 3);
+
+    // User can ALWAYS still inspect and list the session for recovery
+    assert.match(readRamEntry(root, 'priv-fc', 'secret-plan.md', { actor: 'user' }).content, /FAILCLOSED_7741/);
+    const userList = listRamSessions(root, { actor: 'user' });
+    assert.equal(userList.length, 1);
+    assert.equal(userList[0].metaValid, false);
+    assert.equal(userList[0].visibility, 'unverified');
+  };
+
+  // Case 1: _meta.json deleted
+  fs.rmSync(metaAbs);
+  assertAgentBlockedFailClosed('deleted _meta.json');
+  assert.equal(listRamSessions(root, { actor: 'user' })[0].metaError, 'missing');
+
+  // Case 2: _meta.json malformed JSON
+  fs.writeFileSync(metaAbs, '{malformed json!!!', 'utf8');
+  assertAgentBlockedFailClosed('malformed _meta.json');
+  assert.equal(listRamSessions(root, { actor: 'user' })[0].metaError, 'malformed');
+
+  // Case 3: _meta.json incomplete (missing visibility)
+  fs.writeFileSync(metaAbs, JSON.stringify({ version: 1, sessionId: 'priv-fc', agent: 'planner' }), 'utf8');
+  assertAgentBlockedFailClosed('incomplete _meta.json (missing visibility)');
+  assert.equal(listRamSessions(root, { actor: 'user' })[0].metaError, 'incomplete');
+
+  // Case 4: User recovers session metadata -> owner regains access while foreign agent stays blocked
+  updateRamStatus(root, 'priv-fc', { actor: 'user', agent: 'planner', visibility: 'private', status: 'running' });
+  assert.match(vfsCat(root, '/memory/ram/priv-fc/secret-plan.md', { actor: 'agent', agent: 'planner' }).content, /FAILCLOSED_7741/);
+  assert.throws(
+    () => vfsCat(root, '/memory/ram/priv-fc/secret-plan.md', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+});
+
+test('ROM baseline strict validation (P2): missing manifestSha256, unsupported version, or bad files schema fail closed', () => {
+  const root = makeHub();
+  write(root, 'AGENTS.md', '# Policy\n');
+  recordRomBaseline(root);
+  const baseAbs = path.join(root, ...ROM_BASELINE_PARTS);
+  const original = JSON.parse(fs.readFileSync(baseAbs, 'utf8'));
+
+  // 1. Removing manifestSha256 MUST fail closed as tampered / missing-checksum
+  const noSum = { version: original.version, recordedAt: original.recordedAt, files: original.files };
+  fs.writeFileSync(baseAbs, JSON.stringify(noSum, null, 2));
+  const r1 = verifyRomIntegrity(root);
+  assert.equal(r1.baselineCorrupt, true);
+  assert.equal(r1.baselineCorruptReason, 'missing-checksum');
+  assert.equal(r1.status, 'tampered');
+  assert.equal(r1.verified, false);
+  assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1);
+
+  // 2. Unsupported version MUST fail closed
+  const badVer = { ...original, version: 1 };
+  fs.writeFileSync(baseAbs, JSON.stringify(badVer, null, 2));
+  const r2 = verifyRomIntegrity(root);
+  assert.equal(r2.baselineCorrupt, true);
+  assert.equal(r2.baselineCorruptReason, 'unsupported-version');
+  assert.equal(r2.status, 'tampered');
+
+  // 3. Invalid `files` entry schema (malformed sha256) MUST fail closed
+  const badFiles = { ...original, files: { 'AGENTS.md': { sha256: 'not-a-sha', size: 9 } } };
+  fs.writeFileSync(baseAbs, JSON.stringify(badFiles, null, 2));
+  const r3 = verifyRomIntegrity(root);
+  assert.equal(r3.baselineCorrupt, true);
+  assert.equal(r3.status, 'tampered');
+});
+
+test('ROM unverifiable files (P3): oversized, unreadable, or symlinked ROM files mark integrity incomplete and never silently vanish', () => {
+  const root = makeHub();
+  write(root, 'AGENTS.md', '# Policy\n');
+  write(root, 'workflows/normal.md', '# Normal workflow\n');
+  recordRomBaseline(root);
+  assert.equal(verifyRomIntegrity(root).status, 'verified');
+
+  // 1. Oversized ROM file (> 1 MB) -> status=incomplete, listed in unverifiable, CLI exits 1, recordRomBaseline refuses
+  const bigPath = path.join(root, 'workflows', 'oversized.md');
+  fs.writeFileSync(bigPath, 'A'.repeat(ROM_MAX_HASH_BYTES + 1024), 'utf8');
+  const rBig = verifyRomIntegrity(root);
+  assert.equal(rBig.status, 'incomplete');
+  assert.equal(rBig.verified, false);
+  assert.equal(rBig.ok, false);
+  assert.ok(rBig.unverifiable.some((u) => u.relPath === 'workflows/oversized.md' && u.reason === 'oversized'));
+  assert.ok(memoryArchitectureProblems(root).some((p) => p.level === 'error' && /oversized\.md/.test(p.message)));
+  assert.throws(() => recordRomBaseline(root), /unverifiable/i);
+  assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1);
+  fs.rmSync(bigPath);
+
+  // 2. Symlink planted inside workflows/ -> status=incomplete, listed in unverifiable (unsafe-path)
+  const outside = mktmp();
+  write(outside, 'ext.md', '# Outside\n');
+  const symPath = path.join(root, 'workflows', 'linked.md');
+  if (linkFile(path.join(outside, 'ext.md'), symPath)) {
+    const rSym = verifyRomIntegrity(root);
+    assert.equal(rSym.status, 'incomplete');
+    assert.equal(rSym.verified, false);
+    assert.ok(rSym.unverifiable.some((u) => u.relPath === 'workflows/linked.md' && u.reason === 'unsafe-path'));
+    fs.rmSync(symPath);
+  }
+
+  // 3. Unreadable ROM file (chmod 000 on POSIX non-root) -> status=incomplete, listed in unverifiable (unreadable)
+  if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+    const unreadPath = path.join(root, 'workflows', 'normal.md');
+    fs.chmodSync(unreadPath, 0o000);
+    try {
+      const rUn = verifyRomIntegrity(root);
+      assert.equal(rUn.status, 'incomplete');
+      assert.equal(rUn.verified, false);
+      assert.ok(rUn.unverifiable.some((u) => u.relPath === 'workflows/normal.md' && u.reason === 'unreadable'));
+      assert.equal(rUn.missingFromDisk.length, 0, 'unreadable file on disk is reported as unverifiable, not missing');
+      assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1);
+    } finally {
+      fs.chmodSync(unreadPath, 0o644);
+    }
+  }
 });
