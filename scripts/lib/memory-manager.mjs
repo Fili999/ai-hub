@@ -20,7 +20,7 @@ import { estimateTokens } from './usage.mjs';
 import { listFiles } from './util.mjs';
 import { tFor } from './i18n.mjs';
 
-export const ROM_BASELINE_PARTS = Object.freeze(['.tmp', 'rom-baseline.json']);
+export const ROM_BASELINE_PARTS = Object.freeze(['.cache', 'rom-baseline.json']);
 const ROM_MAX_HASH_BYTES = 1024 * 1024;
 
 const isOsReadOnly = (st) => (st.mode & 0o222) === 0;
@@ -29,9 +29,49 @@ function sha256Text(text) {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+function canonicalBaselineHash({ version, recordedAt, files }) {
+  const sorted = Object.fromEntries(Object.keys(files).sort().map((k) => [k, files[k]]));
+  return sha256Text(JSON.stringify({ version, recordedAt, files: sorted }));
+}
+
+/**
+ * Returns every existing locked ROM file relative path:
+ * - core policy files (`ROM_POLICY_FILES`: AGENTS.md, docs/security.md, docs/contracts.md, …)
+ * - all regular non-symlink files inside `ROM_POLICY_DIRS` (`workflows/`, `templates/`)
+ */
+export function listRomLockedRelPaths(root, t = tFor(root)) {
+  const set = new Set();
+  for (const rel of ROM_POLICY_FILES) {
+    try {
+      const info = safeStat(root, rel.split('/'), { t });
+      if (info && info.stat.isFile()) set.add(rel);
+    } catch {
+      /* unsafe/symlinked file reported separately by inspectFileList */
+    }
+  }
+  for (const dirRel of ROM_POLICY_DIRS) {
+    try {
+      const info = safeStat(root, dirRel.split('/'), { t });
+      if (!info || !info.stat.isDirectory()) continue;
+      for (const f of listFiles(info.path, { maxDepth: 6, maxFiles: 2000 })) {
+        const full = path.join(info.path, f);
+        try {
+          const st = fs.lstatSync(full);
+          if (!st.isSymbolicLink() && st.isFile()) set.add(`${dirRel}/${f}`);
+        } catch {
+          /* ignore transient file */
+        }
+      }
+    } catch {
+      /* unsafe dir reported by inspectDirGroup */
+    }
+  }
+  return [...set].sort();
+}
+
 function hashRomPolicies(root, t) {
   const entries = [];
-  for (const rel of ROM_POLICY_FILES) {
+  for (const rel of listRomLockedRelPaths(root, t)) {
     const parts = rel.split('/');
     let info;
     try {
@@ -56,31 +96,81 @@ function hashRomPolicies(root, t) {
 }
 
 /**
- * Records a local SHA-256 baseline for all existing locked ROM policy files in `.tmp/rom-baseline.json`.
- * Enables tamper detection when a native AI tool bypasses VFS and edits a protected policy file directly.
+ * Records a local SHA-256 baseline for all locked ROM files (policies, workflows/, templates/)
+ * in `.cache/rom-baseline.json` (outside `.tmp/` scratch space) with a self-integrity digest.
+ * Note: detects accidental or out-of-band modifications; does not constitute kernel/OS isolation against hostile same-UID processes.
  */
-export function recordRomBaseline(root, { now = new Date() } = {}) {
+export function recordRomBaseline(root, { now = new Date(), lockBaseline = null } = {}) {
   const t = tFor(root);
   const hashed = hashRomPolicies(root, t);
   const files = Object.fromEntries(hashed.map((e) => [e.relPath, { sha256: e.sha256, size: e.size }]));
-  const doc = { version: 1, recordedAt: now.toISOString(), files };
-  writeFileSafe(root, [...ROM_BASELINE_PARTS], JSON.stringify(doc, null, 2) + '\n', { overwrite: true, maxBytes: 128 * 1024, t });
-  return { recordedAt: doc.recordedAt, count: hashed.length, files };
+  const base = { version: 2, recordedAt: now.toISOString(), files };
+  const doc = { ...base, manifestSha256: canonicalBaselineHash(base) };
+
+  // If the baseline file is currently OS-locked (0444), unlock it briefly for this authorized update.
+  let wasLocked = false;
+  try {
+    const existing = safeStat(root, [...ROM_BASELINE_PARTS], { t });
+    if (existing && existing.stat.isFile() && isOsReadOnly(existing.stat)) {
+      wasLocked = true;
+      fs.chmodSync(existing.path, 0o644);
+    }
+  } catch {
+    /* not yet created */
+  }
+
+  writeFileSafe(root, [...ROM_BASELINE_PARTS], JSON.stringify(doc, null, 2) + '\n', { overwrite: true, maxBytes: 512 * 1024, t });
+  const shouldLock = lockBaseline === null ? wasLocked : Boolean(lockBaseline);
+  if (shouldLock) {
+    const written = safeStat(root, [...ROM_BASELINE_PARTS], { t });
+    if (written && written.stat.isFile()) fs.chmodSync(written.path, 0o444);
+  }
+  return { recordedAt: doc.recordedAt, count: hashed.length, files, baselineLocked: shouldLock };
 }
 
 /**
- * Verifies current locked ROM policy files against the local SHA-256 baseline and checks OS read-only bits.
+ * Verifies all locked ROM files (policies + workflows/ + templates/) against `.cache/rom-baseline.json`
+ * and inspects OS read-only bits.
+ * Status is strictly:
+ *   - 'no-baseline' : no baseline recorded yet (verified=false)
+ *   - 'tampered'    : corrupt baseline, modified file, or missing baseline file (verified=false, ok=false)
+ *   - 'incomplete'  : new untracked ROM files exist that are not yet in the baseline (verified=false, ok=false)
+ *   - 'verified'    : baseline valid and every locked ROM file matches SHA-256 with zero untracked/missing files (verified=true, ok=true)
  */
 export function verifyRomIntegrity(root) {
   const t = tFor(root);
   const live = hashRomPolicies(root, t);
   let baseline = null;
-  try {
-    const raw = readFileSafe(root, [...ROM_BASELINE_PARTS], { maxBytes: 128 * 1024, t });
-    const parsed = JSON.parse(raw.content);
-    if (parsed && typeof parsed === 'object' && parsed.files && typeof parsed.files === 'object') baseline = parsed;
-  } catch {
-    baseline = null;
+  let baselinePresent = false;
+  let baselineCorrupt = false;
+  let baselineOsReadOnly = false;
+
+  const baseInfo = (() => {
+    try {
+      return safeStat(root, [...ROM_BASELINE_PARTS], { t });
+    } catch {
+      baselinePresent = true;
+      baselineCorrupt = true;
+      return null;
+    }
+  })();
+
+  if (baseInfo && baseInfo.stat.isFile()) {
+    baselinePresent = true;
+    baselineOsReadOnly = isOsReadOnly(baseInfo.stat);
+    try {
+      const raw = readFileSafe(root, [...ROM_BASELINE_PARTS], { maxBytes: 512 * 1024, t });
+      const parsed = JSON.parse(raw.content);
+      if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {
+        baselineCorrupt = true;
+      } else if (parsed.manifestSha256 && parsed.manifestSha256 !== canonicalBaselineHash(parsed)) {
+        baselineCorrupt = true;
+      } else {
+        baseline = parsed;
+      }
+    } catch {
+      baselineCorrupt = true;
+    }
   }
 
   const baselineFiles = baseline?.files ?? {};
@@ -93,7 +183,9 @@ export function verifyRomIntegrity(root) {
   for (const e of live) {
     const expected = baselineFiles[e.relPath];
     let status = 'no-baseline';
-    if (baseline) {
+    if (baselineCorrupt) {
+      status = 'tampered';
+    } else if (baseline) {
       if (!expected) {
         status = 'untracked';
         untracked.push(e.relPath);
@@ -107,17 +199,30 @@ export function verifyRomIntegrity(root) {
     files.push({ ...e, status });
   }
 
-  if (baseline) {
+  if (baseline && !baselineCorrupt) {
     for (const rel of Object.keys(baselineFiles)) {
       if (!liveByPath.has(rel)) missingFromDisk.push(rel);
     }
   }
 
   const osLockedCount = live.filter((e) => e.osReadOnly).length;
+  const status = baselineCorrupt || tampered.length > 0 || missingFromDisk.length > 0
+    ? 'tampered'
+    : !baselinePresent
+      ? 'no-baseline'
+      : untracked.length > 0
+        ? 'incomplete'
+        : 'verified';
+
   return {
-    baselineRecorded: Boolean(baseline),
+    status,
+    verified: status === 'verified',
+    ok: status === 'verified',
+    baselineRecorded: Boolean(baseline && !baselineCorrupt),
+    baselineCorrupt,
+    baselineOsReadOnly,
+    baselinePath: ROM_BASELINE_PARTS.join('/'),
     recordedAt: baseline?.recordedAt ?? null,
-    ok: tampered.length === 0 && missingFromDisk.length === 0,
     checkedCount: live.length,
     osLockedCount,
     osTotalCount: live.length,
@@ -132,34 +237,49 @@ export function verifyRomIntegrity(root) {
 }
 
 /**
- * Opt-in OS-level read-only lock (0o444 on POSIX, FILE_ATTRIBUTE_READONLY on Windows) for locked ROM policy files.
- * Also updates the SHA-256 baseline so subsequent out-of-band modifications are detected immediately.
+ * Opt-in OS-level read-only lock (0o444 on POSIX, FILE_ATTRIBUTE_READONLY on Windows) for all locked ROM files
+ * (`ROM_POLICY_FILES` + `workflows/` + `templates/`) and the baseline file itself.
+ * Guards against accidental edits by native tools; does not stop a hostile same-UID process that unlinks/replaces files.
  */
 export function lockRomFiles(root, { recordBaseline = true, now = new Date() } = {}) {
   const t = tFor(root);
   const locked = [];
-  for (const rel of ROM_POLICY_FILES) {
+  for (const rel of listRomLockedRelPaths(root, t)) {
     const info = safeStat(root, rel.split('/'), { t });
     if (!info || !info.stat.isFile()) continue;
     fs.chmodSync(info.path, 0o444);
     locked.push(rel);
   }
-  const baseline = recordBaseline ? recordRomBaseline(root, { now }) : null;
+  const baseline = recordBaseline ? recordRomBaseline(root, { now, lockBaseline: true }) : null;
+  if (!recordBaseline) {
+    try {
+      const baseInfo = safeStat(root, [...ROM_BASELINE_PARTS], { t });
+      if (baseInfo && baseInfo.stat.isFile()) fs.chmodSync(baseInfo.path, 0o444);
+    } catch {
+      /* no baseline yet */
+    }
+  }
   return { locked, baseline };
 }
 
 /**
- * Restores owner write permission (0o644) on locked ROM policy files after explicit user confirmation.
+ * Restores owner write permission (0o644) on all locked ROM files and the baseline file after explicit confirmation.
  */
 export function unlockRomFiles(root, { confirm = false } = {}) {
   const t = tFor(root);
   if (confirm !== true) throw new Error(t('rom.unlockConfirmNeeded'));
   const unlocked = [];
-  for (const rel of ROM_POLICY_FILES) {
+  for (const rel of listRomLockedRelPaths(root, t)) {
     const info = safeStat(root, rel.split('/'), { t });
     if (!info || !info.stat.isFile()) continue;
     fs.chmodSync(info.path, 0o644);
     unlocked.push(rel);
+  }
+  try {
+    const baseInfo = safeStat(root, [...ROM_BASELINE_PARTS], { t });
+    if (baseInfo && baseInfo.stat.isFile()) fs.chmodSync(baseInfo.path, 0o644);
+  } catch {
+    /* ignore missing baseline */
   }
   return { unlocked };
 }
@@ -240,6 +360,14 @@ export function inspectRom(root, settings = readSettings(root)) {
   const bytes = policies.bytes + configs.bytes + policyDirs.bytes + externalDirs.bytes;
   const files = policies.items.length + configs.items.length + policyDirs.files + externalDirs.files;
   const warnings = [...policies.warnings, ...configs.warnings, ...policyDirs.warnings, ...externalDirs.warnings];
+  if (integrity.baselineCorrupt) {
+    warnings.push({
+      level: 'error',
+      layer: LAYERS.ROM,
+      file: integrity.baselinePath,
+      message: t('rom.baselineCorrupt', { file: integrity.baselinePath }),
+    });
+  }
   for (const hit of integrity.tampered) {
     warnings.push({
       level: 'error',
@@ -254,6 +382,14 @@ export function inspectRom(root, settings = readSettings(root)) {
       layer: LAYERS.ROM,
       file: rel,
       message: t('rom.missingBaselineFile', { file: rel }),
+    });
+  }
+  for (const rel of integrity.untracked) {
+    warnings.push({
+      level: 'warn',
+      layer: LAYERS.ROM,
+      file: rel,
+      message: t('rom.untrackedWarning', { file: rel }),
     });
   }
 

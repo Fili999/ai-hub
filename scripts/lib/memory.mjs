@@ -2,6 +2,7 @@
 // Only what has future value: decisions, lessons, metrics. Never secrets: every write passes the secret
 // check from repo.mjs plus assignment checks ("password: ..."). Writes only inside memory/, never overwriting,
 // and never through a symlink/junction (also not in intermediate folders): see safefs.mjs.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseFrontmatter, toList } from './frontmatter.mjs';
@@ -14,7 +15,8 @@ import { tFor } from './i18n.mjs';
 
 export const MEMORY_DIR = 'memory';
 export const MEMORY_INDEX_PARTS = Object.freeze(['index', 'memoryindex.json']);
-export const MEMORY_INDEX_FORMAT = 1;
+export const MEMORY_INDEX_FORMAT = 2;
+const RACY_WINDOW_NS = 2_000_000_000n; // 2s safety window against same-size rapid edits on coarse-timestamp filesystems
 
 /** Note types and their folders (as they appear in Obsidian). */
 export const TYPES = {
@@ -217,13 +219,19 @@ function compactSummary(body) {
 
 /**
  * Lightweight incremental SSD metadata index (`index/memoryindex.json`, Git-ignored via `index/*.json`).
- * Reads a note file from disk ONLY when it is new or its `mtimeMs`/`size` changed since the last index build.
- * Never stores full note bodies or text from files flagged by `memorySecret()`.
+ * Hybrid cache invalidation:
+ *  - Tracks nanosecond `mtimeNs`, `ctimeNs`, inode (`ino`), byte `size`, and content `sha256`.
+ *  - Steady-state unchanged notes older than the 2s racy window are reused with ZERO disk reads.
+ *  - Racily fresh notes (modified/indexed within 2s, where same-size edits could share a timestamp tick)
+ *    are verified by SHA-256 so same-size rapid edits never serve stale metadata.
+ *  - Never stores full note bodies or summary/keywords from files flagged by `memorySecret()`.
  */
-export function ensureMemoryIndex(root, { force = false } = {}) {
+export function ensureMemoryIndex(root, { force = false, nowMs = Date.now() } = {}) {
   const t = tFor(root);
   const dir = path.join(root, MEMORY_DIR);
-  if (!fs.existsSync(dir)) return { entries: [], problems: [], stats: { total: 0, reused: 0, parsed: 0, indexWritten: false } };
+  if (!fs.existsSync(dir)) {
+    return { entries: [], problems: [], stats: { total: 0, reused: 0, parsed: 0, hashVerified: 0, unreadable: 0, indexWritten: false } };
+  }
 
   try {
     safeDir(root, [MEMORY_DIR], { t });
@@ -231,7 +239,7 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
     return {
       entries: [],
       problems: [{ level: 'error', file: MEMORY_DIR, message: t('memory.problemUnsafeDir') }],
-      stats: { total: 0, reused: 0, parsed: 0, indexWritten: false },
+      stats: { total: 0, reused: 0, parsed: 0, hashVerified: 0, unreadable: 0, indexWritten: false },
     };
   }
 
@@ -246,6 +254,13 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
     }
   }
   const prevEntries = prevDoc?.entries ?? {};
+  const nowNs = BigInt(Math.round(nowMs)) * 1_000_000n;
+  let prevIndexedAtNs = 0n;
+  try {
+    if (prevDoc?.indexedAtNs) prevIndexedAtNs = BigInt(prevDoc.indexedAtNs);
+  } catch {
+    prevIndexedAtNs = 0n;
+  }
 
   const files = listFiles(dir, { maxDepth: 4, maxFiles: 5000 }).filter(
     (f) => f.endsWith('.md') && !f.startsWith('.obsidian/') && f !== 'README.md',
@@ -255,22 +270,66 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
   const problems = [];
   let reused = 0;
   let parsed = 0;
-  let changed = !prevDoc || Object.keys(prevEntries).length !== files.length;
+  let hashVerified = 0;
+  let unreadable = 0;
+  let changed = !prevDoc;
 
   for (const rel of files) {
     const file = `${MEMORY_DIR}/${rel}`;
     const full = path.join(dir, rel);
     let st;
     try {
-      st = fs.lstatSync(full);
+      st = fs.lstatSync(full, { bigint: true });
       if (st.isSymbolicLink() || !st.isFile()) continue;
     } catch {
+      unreadable++;
+      problems.push({ level: 'warn', file, message: t('memory.problemUnreadable', { file }) });
       continue;
     }
-    const mtimeMs = Math.round(st.mtimeMs);
+    const mtimeNs = String(st.mtimeNs);
+    const ctimeNs = String(st.ctimeNs);
+    const ino = String(st.ino);
+    const size = Number(st.size);
+    const mtimeMs = Number(st.mtimeNs / 1_000_000n);
     const prev = prevEntries[file];
 
-    if (prev && prev.mtimeMs === mtimeMs && prev.size === st.size) {
+    const statMatches =
+      !force &&
+      Boolean(prev) &&
+      prev.mtimeNs === mtimeNs &&
+      prev.ctimeNs === ctimeNs &&
+      prev.ino === ino &&
+      prev.size === size &&
+      typeof prev.sha256 === 'string';
+
+    const isRacilyFresh =
+      prevIndexedAtNs === 0n ||
+      prevIndexedAtNs - st.mtimeNs < RACY_WINDOW_NS ||
+      nowNs - st.mtimeNs < RACY_WINDOW_NS;
+
+    if (statMatches && !isRacilyFresh) {
+      reused++;
+      nextMap[file] = prev;
+      if (Array.isArray(prev.problems)) problems.push(...prev.problems);
+      if (prev.valid) entries.push(prev);
+      continue;
+    }
+
+    let text;
+    try {
+      text = readFileSafe(root, [MEMORY_DIR, ...rel.split('/')], { maxBytes: 128 * 1024, truncate: true, t }).content;
+    } catch {
+      unreadable++;
+      changed = true;
+      problems.push({ level: 'warn', file, message: t('memory.problemUnreadable', { file }) });
+      continue;
+    }
+
+    const sha256 = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+
+    if (statMatches && prev.sha256 === sha256) {
+      // Racily fresh file verified byte-identical by SHA-256: keep parsed metadata without reparsing
+      hashVerified++;
       reused++;
       nextMap[file] = prev;
       if (Array.isArray(prev.problems)) problems.push(...prev.problems);
@@ -280,12 +339,6 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
 
     changed = true;
     parsed++;
-    let text;
-    try {
-      text = readFileSafe(root, [MEMORY_DIR, ...rel.split('/')], { maxBytes: 128 * 1024, truncate: true, t }).content;
-    } catch {
-      continue;
-    }
 
     const fileProblems = [];
     const { data, body, error } = parseFrontmatter(text);
@@ -293,7 +346,7 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
     if (why) fileProblems.push({ level: 'error', file, message: t('memory.problemSecret', { file, why }) });
     if (error || !TYPES[data.type] || !data.title) {
       fileProblems.push({ level: 'warn', file, message: t('memory.problemMissingFields', { file, types: Object.keys(TYPES).join(', ') }) });
-      const rec = { file, valid: false, size: st.size, mtimeMs, problems: fileProblems };
+      const rec = { file, valid: false, size, mtimeMs, mtimeNs, ctimeNs, ino, sha256, problems: fileProblems };
       nextMap[file] = rec;
       problems.push(...fileProblems);
       continue;
@@ -316,8 +369,12 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
       project,
       summary: why ? '' : compactSummary(cleanBody),
       keywords,
-      size: st.size,
+      size,
       mtimeMs,
+      mtimeNs,
+      ctimeNs,
+      ino,
+      sha256,
       bodyChars: cleanBody.length,
       estimatedTokens: estimateTokens(cleanBody.length + title.length),
       ...(fileProblems.length ? { problems: fileProblems } : {}),
@@ -327,10 +384,24 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
     entries.push(rec);
   }
 
+  // Detect deleted or renamed files removed since previous index build
+  if (!changed) {
+    const prevKeys = Object.keys(prevEntries);
+    const nextKeys = Object.keys(nextMap);
+    if (prevKeys.length !== nextKeys.length || prevKeys.some((k) => !Object.prototype.hasOwnProperty.call(nextMap, k))) {
+      changed = true;
+    }
+  }
+
   let indexWritten = false;
   if (changed) {
     try {
-      const doc = { format: MEMORY_INDEX_FORMAT, updatedAt: new Date().toISOString(), entries: nextMap };
+      const doc = {
+        format: MEMORY_INDEX_FORMAT,
+        updatedAt: new Date(nowMs).toISOString(),
+        indexedAtNs: String(nowNs),
+        entries: nextMap,
+      };
       writeFileSafe(root, [...MEMORY_INDEX_PARTS], JSON.stringify(doc, null, 2) + '\n', { overwrite: true, maxBytes: 2 * 1024 * 1024, t });
       indexWritten = true;
     } catch {
@@ -338,7 +409,7 @@ export function ensureMemoryIndex(root, { force = false } = {}) {
     }
   }
 
-  return { entries, problems, stats: { total: entries.length, reused, parsed, indexWritten } };
+  return { entries, problems, stats: { total: entries.length, reused, parsed, hashVerified, unreadable, indexWritten } };
 }
 
 /**

@@ -4,8 +4,28 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REPO, cleanupAfter, linkDir, makeHub, mktmp, run, write } from './helpers.mjs';
-import { RamError, appendRamEntry, cleanupRam, createRamSession, listRamSessions, readRamEntry, writeRamEntry } from '../scripts/lib/ram.mjs';
-import { inspectMemoryArchitecture, lockRomFiles, memoryArchitectureProblems, recordRomBaseline, unlockRomFiles, verifyRomIntegrity } from '../scripts/lib/memory-manager.mjs';
+import {
+  RamError,
+  answerRamQuestion,
+  appendRamEntry,
+  askRamQuestion,
+  cleanupRam,
+  createRamSession,
+  listRamQuestions,
+  listRamSessions,
+  readRamEntry,
+  updateRamStatus,
+  writeRamEntry,
+} from '../scripts/lib/ram.mjs';
+import {
+  ROM_BASELINE_PARTS,
+  inspectMemoryArchitecture,
+  lockRomFiles,
+  memoryArchitectureProblems,
+  recordRomBaseline,
+  unlockRomFiles,
+  verifyRomIntegrity,
+} from '../scripts/lib/memory-manager.mjs';
 import { PermissionError } from '../scripts/lib/permissions.mjs';
 import { append as vfsAppend, cat as vfsCat, write as vfsWrite } from '../scripts/lib/vfs.mjs';
 import { writeSettings } from '../scripts/lib/settings.mjs';
@@ -50,8 +70,9 @@ test('RAM: session isolation, large-output excerpts, secret rejection, and reten
   assert.equal(fs.existsSync(path.join(root, '.tmp', 'ram', 'task-alpha')), false);
   assert.equal(fs.existsSync(path.join(root, '.tmp', 'ram', 'task-beta', 'notes.md')), true);
 
-  // Clear all removes remaining sessions
-  const cleared = cleanupRam(root, { all: true });
+  // Clear all requires explicit confirm: true and removes remaining sessions
+  assert.throws(() => cleanupRam(root, { all: true }), RamError);
+  const cleared = cleanupRam(root, { all: true, confirm: true });
   assert.deepEqual(cleared.removed, ['task-beta']);
   assert.equal(listRamSessions(root).length, 0);
 });
@@ -147,54 +168,145 @@ test('memoryArchitectureProblems: flags symlinked RAM directory', () => {
   assert.ok(probs.some((p) => p.level === 'error' && /RAM/i.test(p.message)));
 });
 
-test('ROM hardening: SHA-256 baseline detects out-of-band tampering, OS read-only lock blocks direct writes, and unlock requires confirm', () => {
+test('ROM hardening: workflows/templates in SHA-256 baseline, untracked files mark incomplete, protected baseline, OS lock & unlock confirm', () => {
   const root = makeHub();
   write(root, 'AGENTS.md', '# Original ROM Policy\nDo not modify.\n');
   write(root, 'docs/security.md', '# Security Policy\nStrict.\n');
+  write(root, 'workflows/release-flow.md', '# Release Workflow\nStep 1.\n');
+  write(root, 'templates/skill/SKILL.md', '---\nname: tpl\ndescription: Template\n---\n');
 
   try {
-    // 1. Record SHA-256 baseline -> clean verification
+    // 0. Before baseline -> no-baseline (verified=false)
+    const pre = verifyRomIntegrity(root);
+    assert.equal(pre.status, 'no-baseline');
+    assert.equal(pre.verified, false);
+    assert.equal(pre.baselinePath, '.cache/rom-baseline.json');
+
+    // 1. Record SHA-256 baseline -> includes policies, workflows/ and templates/
     const base = recordRomBaseline(root);
-    assert.ok(base.count >= 2);
+    assert.ok(base.files['AGENTS.md'], 'tracks AGENTS.md');
+    assert.ok(base.files['workflows/release-flow.md'], 'tracks workflows/');
+    assert.ok(base.files['templates/skill/SKILL.md'], 'tracks templates/');
+    assert.equal(fs.existsSync(path.join(root, ...ROM_BASELINE_PARTS)), true, 'baseline stored in .cache/, not .tmp/');
     const okCheck = verifyRomIntegrity(root);
-    assert.equal(okCheck.baselineRecorded, true);
+    assert.equal(okCheck.status, 'verified');
+    assert.equal(okCheck.verified, true);
     assert.equal(okCheck.ok, true);
-    assert.equal(okCheck.tampered.length, 0);
 
-    // 2. Simulate an AI tool bypassing VFS and directly modifying AGENTS.md on disk
-    fs.writeFileSync(path.join(root, 'AGENTS.md'), '# Tampered outside VFS!\n');
+    // 2. Adding an untracked ROM file makes integrity INCOMPLETE (never verified / ok=false)
+    write(root, 'workflows/new-untracked.md', '# Unverified workflow\n');
+    const inc = verifyRomIntegrity(root);
+    assert.equal(inc.status, 'incomplete');
+    assert.equal(inc.verified, false);
+    assert.equal(inc.ok, false);
+    assert.deepEqual(inc.untracked, ['workflows/new-untracked.md']);
+    assert.ok(memoryArchitectureProblems(root).some((p) => p.level === 'warn' && /new-untracked\.md/.test(p.message)));
+    assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 1, 'CLI verify exits 1 on incomplete baseline');
+    fs.rmSync(path.join(root, 'workflows/new-untracked.md'));
+
+    // 3. Direct out-of-band edit to workflows/ OR AGENTS.md is caught as tampered
+    fs.writeFileSync(path.join(root, 'workflows/release-flow.md'), '# Tampered workflow!\n');
     const tampered = verifyRomIntegrity(root);
+    assert.equal(tampered.status, 'tampered');
+    assert.equal(tampered.verified, false);
     assert.equal(tampered.ok, false);
-    assert.equal(tampered.tampered.length, 1);
-    assert.equal(tampered.tampered[0].relPath, 'AGENTS.md');
-    const probs = memoryArchitectureProblems(root);
-    assert.ok(probs.some((p) => p.level === 'error' && /AGENTS\.md/.test(p.message)), 'doctor catches out-of-band ROM edit');
+    assert.equal(tampered.tampered[0].relPath, 'workflows/release-flow.md');
+    assert.ok(memoryArchitectureProblems(root).some((p) => p.level === 'error' && /release-flow\.md/.test(p.message)));
 
-    // 3. Opt-in OS read-only lock (0o444) re-records baseline and blocks direct writes on non-root accounts
+    // 4. Opt-in OS read-only lock (0o444) locks policies, workflows, templates AND baseline itself
     const locked = lockRomFiles(root);
     assert.ok(locked.locked.includes('AGENTS.md'));
+    assert.ok(locked.locked.includes('workflows/release-flow.md'));
+    assert.ok(locked.locked.includes('templates/skill/SKILL.md'));
     const lockedStatus = verifyRomIntegrity(root);
-    assert.equal(lockedStatus.ok, true);
+    assert.equal(lockedStatus.status, 'verified');
     assert.equal(lockedStatus.osLocked, true);
-    assert.equal(lockedStatus.osLockedCount, lockedStatus.osTotalCount);
+    assert.equal(lockedStatus.baselineOsReadOnly, true, 'baseline file itself is OS read-only when locked');
     if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
-      assert.throws(() => fs.writeFileSync(path.join(root, 'AGENTS.md'), 'bypass attempt'), /EACCES|EPERM/);
+      assert.throws(() => fs.writeFileSync(path.join(root, 'workflows/release-flow.md'), 'bypass'), /EACCES|EPERM/);
+      assert.throws(() => fs.writeFileSync(path.join(root, ...ROM_BASELINE_PARTS), '{}'), /EACCES|EPERM/);
     }
 
-    // 4. Unlocking requires explicit confirmation
+    // 5. Unlock requires explicit confirmation
     assert.throws(() => unlockRomFiles(root, { confirm: false }), /confirm/i);
     assert.equal(run('memory.mjs', ['rom', 'verify', '--json'], { root }).code, 0);
     assert.notEqual(run('memory.mjs', ['rom', 'unlock'], { root }).code, 0);
     assert.equal(run('memory.mjs', ['rom', 'unlock', '--confirm', '--json'], { root }).code, 0);
+    assert.equal(verifyRomIntegrity(root).osLocked, false);
 
-    const unlockedStatus = verifyRomIntegrity(root);
-    assert.equal(unlockedStatus.osLocked, false);
+    // 6. Tampering directly with baseline JSON breaks self-checksum -> baselineCorrupt & status=tampered
+    const baseAbs = path.join(root, ...ROM_BASELINE_PARTS);
+    const parsedBase = JSON.parse(fs.readFileSync(baseAbs, 'utf8'));
+    parsedBase.files['AGENTS.md'].sha256 = '0'.repeat(64);
+    fs.writeFileSync(baseAbs, JSON.stringify(parsedBase, null, 2));
+    const corruptCheck = verifyRomIntegrity(root);
+    assert.equal(corruptCheck.baselineCorrupt, true);
+    assert.equal(corruptCheck.status, 'tampered');
+    assert.equal(corruptCheck.verified, false);
+    assert.ok(memoryArchitectureProblems(root).some((p) => p.level === 'error' && /rom-baseline\.json/.test(p.message)));
   } finally {
-    // Always restore writable mode so Windows/POSIX temp cleanup never hits EPERM
     try {
       unlockRomFiles(root, { confirm: true });
     } catch {
       /* ignore */
     }
   }
+});
+
+test('RAM private access control: updateRamStatus, askRamQuestion, answerRamQuestion, listRamQuestions, cleanupRam, and CLI enforce permissions consistently', () => {
+  const root = makeHub();
+  createRamSession(root, 'priv-ops', { agent: 'planner', visibility: 'private', allowedAgents: ['reviewer'], task: 'Private work' });
+  const asked = askRamQuestion(root, 'priv-ops', { agent: 'planner', actor: 'agent', callerAgent: 'planner', text: 'Keep private?' });
+  const qid = asked.question.id;
+
+  // Foreign agent ('tester') is blocked across EVERY RAM operation
+  assert.throws(
+    () => updateRamStatus(root, 'priv-ops', { actor: 'agent', callerAgent: 'tester', agent: 'planner', status: 'done' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => askRamQuestion(root, 'priv-ops', { actor: 'agent', callerAgent: 'tester', text: 'Unauthorized question?' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => answerRamQuestion(root, 'priv-ops', qid, 'Spoofed answer', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.equal(listRamQuestions(root, { actor: 'agent', agent: 'tester' }).length, 0, 'listRamQuestions filters private sessions');
+  assert.throws(
+    () => listRamQuestions(root, { sessionId: 'priv-ops', actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => cleanupRam(root, { sessionId: 'priv-ops', actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => cleanupRam(root, { all: true, confirm: true, actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+
+  // Allowlisted peer ('reviewer') can read questions & update status, but CANNOT delete session or change visibility
+  assert.equal(listRamQuestions(root, { actor: 'agent', agent: 'reviewer' }).length, 1);
+  assert.throws(
+    () => updateRamStatus(root, 'priv-ops', { actor: 'agent', callerAgent: 'reviewer', visibility: 'shared' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => cleanupRam(root, { sessionId: 'priv-ops', actor: 'agent', agent: 'reviewer' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+
+  // CLI memory.mjs propagates --as-agent and requires --confirm on cleanup --all
+  assert.equal(run('memory.mjs', ['ram', 'cleanup', '--all'], { root }).code, 2, 'CLI cleanup --all requires --confirm');
+  assert.equal(run('memory.mjs', ['ram', 'status', '--session', 'priv-ops', '--as-agent', 'tester', '--agent', 'planner', '--status', 'done'], { root }).code, 3);
+  assert.equal(run('memory.mjs', ['ram', 'ask', '--session', 'priv-ops', '--as-agent', 'tester', '--question', 'Injected?'], { root }).code, 3);
+  assert.equal(run('memory.mjs', ['ram', 'answer', '--session', 'priv-ops', '--id', qid, '--as-agent', 'tester', '--answer', 'No'], { root }).code, 3);
+  assert.deepEqual(JSON.parse(run('memory.mjs', ['ram', 'questions', '--as-agent', 'tester', '--json'], { root }).out), []);
+  assert.equal(run('memory.mjs', ['ram', 'cleanup', '--session', 'priv-ops', '--as-agent', 'tester'], { root }).code, 3);
+
+  // Owner ('planner') can answer and delete own session via CLI
+  assert.equal(run('memory.mjs', ['ram', 'answer', '--session', 'priv-ops', '--id', qid, '--as-agent', 'planner', '--answer', 'Yes'], { root }).code, 0);
+  assert.equal(run('memory.mjs', ['ram', 'cleanup', '--session', 'priv-ops', '--as-agent', 'planner', '--json'], { root }).code, 0);
+  assert.equal(listRamSessions(root).length, 0);
 });

@@ -417,11 +417,13 @@ export default function create(ctx) {
           'dd',
           null,
           `OS lock ${rom.integrity?.osLockedCount ?? 0}/${rom.integrity?.osTotalCount ?? 0} · ${
-            rom.integrity?.baselineRecorded
-              ? rom.integrity.ok
-                ? 'SHA-256 verified'
-                : `${rom.integrity.tampered.length} tampered`
-              : 'baseline not recorded'
+            rom.integrity?.status === 'verified'
+              ? `SHA-256 verified (${rom.integrity.checkedCount} files)`
+              : rom.integrity?.status === 'incomplete'
+                ? `Incomplete (${rom.integrity.untracked.length} unverified file(s))`
+                : rom.integrity?.status === 'tampered'
+                  ? `Tampered (${rom.integrity.baselineCorrupt ? 'corrupt baseline' : `${rom.integrity.tampered.length} changed, ${rom.integrity.missingFromDisk.length} missing`})`
+                  : 'Baseline not recorded'
           }`,
         ),
         h('dt', null, 'External managed'),
@@ -508,6 +510,7 @@ export default function create(ctx) {
                 { class: 'actions-row' },
                 f.osReadOnly ? h('span', { class: 'badge ok' }, 'OS 0444') : null,
                 f.integrityStatus === 'tampered' ? h('span', { class: 'badge high' }, 'tampered') : null,
+                f.integrityStatus === 'untracked' ? h('span', { class: 'badge medium' }, 'unverified') : null,
                 h('span', { class: `badge ${f.protection === 'locked' ? 'medium' : ''}` }, f.protection),
               ),
             ),

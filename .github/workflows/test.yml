@@ -2,10 +2,10 @@
 # Light matrix: Linux with Node 22 and 24, Windows and macOS with Node 22.
 name: test
 
-# Only on main and on pull requests (plus manual runs): a branch that is already in a pull request does not run twice.
+# Runs on main, feature/fix branches, pull requests, and manual runs so every branch gets verifiable cross-platform checks.
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'chore/**', 'ci/**']
   pull_request:
   workflow_dispatch:
 
@@ -39,4 +39,7 @@ jobs:
           git config --global user.name "ai-hub ci"
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
+      - run: npm run inventory
+      - run: npm run doctor
+      - run: npm run guide -- --check
       - run: npm test
