@@ -1967,6 +1967,7 @@
   "rom.unverifiableWarning": "ROM file \"{file}\" could not be verified ({reason}); ROM integrity is incomplete.",
   "rom.unverifiableOversized": "ROM file \"{file}\" ({size} bytes) exceeds the verification size cap ({max} bytes).",
   "rom.unverifiableMaxDepth": "ROM directory \"{dir}\" exceeds the maximum verification depth ({depth}); nested entries were not verified.",
+  "rom.unverifiableMaxEntries": "ROM scan exceeded the global entry limit ({max}) while inspecting \"{dir}\"; remaining entries were not verified.",
   "rom.unverifiableSpecialFile": "ROM path \"{file}\" is a special non-regular file (e.g. FIFO, socket, or device) and cannot be verified.",
   "rom.baselineRefusedUnverifiable": "Cannot record ROM baseline while unverifiable ROM file(s) exist: {files}.",
   "rom.baselineCorrupt": "ROM integrity baseline \"{file}\" is unreadable, malformed, missing its checksum, or failed verification.",

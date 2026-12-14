@@ -24,6 +24,7 @@ export const ROM_BASELINE_PARTS = Object.freeze(['.cache', 'rom-baseline.json'])
 export const ROM_BASELINE_VERSION = 2;
 export const ROM_MAX_HASH_BYTES = 1024 * 1024;
 export const ROM_MAX_DIR_DEPTH = 6;
+export const ROM_MAX_ENTRIES = 2000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const isOsReadOnly = (st) => (st.mode & 0o222) === 0;
@@ -62,15 +63,19 @@ function validateBaselineDoc(parsed) {
 
 /**
  * Collects all existing locked ROM file candidates across `ROM_POLICY_FILES` and `ROM_POLICY_DIRS`
- * (`workflows/`, `templates/`), also surfacing unsafe/symlinked/unreadable directory entries in `unverifiable`.
+ * (`workflows/`, `templates/`), streaming directories via `opendirSync` with a global `maxEntries` cap
+ * so huge directories cannot exhaust memory and always flag `unverifiable` (`max-entries`).
  */
-function collectRomLockedCandidates(root, t) {
+function collectRomLockedCandidates(root, t, { maxEntries = ROM_MAX_ENTRIES } = {}) {
   const safeSet = new Set();
   const unverifiable = [];
   const seenUnverifiable = new Set();
+  let entriesSeen = 0;
+  let limitHit = false;
   const addUnverifiable = (relPath, reason, message, size = null) => {
-    if (seenUnverifiable.has(relPath)) return;
-    seenUnverifiable.add(relPath);
+    const key = `${relPath}:${reason}`;
+    if (seenUnverifiable.has(key)) return;
+    seenUnverifiable.add(key);
     unverifiable.push({ relPath, reason, message, size });
   };
 
@@ -84,6 +89,12 @@ function collectRomLockedCandidates(root, t) {
       addUnverifiable(rel, 'unreadable', e.message);
       continue;
     }
+    entriesSeen++;
+    if (entriesSeen > maxEntries) {
+      limitHit = true;
+      addUnverifiable(rel, 'max-entries', t('rom.unverifiableMaxEntries', { dir: rel, max: maxEntries }));
+      break;
+    }
     try {
       const info = safeStat(root, rel.split('/'), { t });
       if (info && info.stat.isFile()) safeSet.add(rel);
@@ -94,45 +105,65 @@ function collectRomLockedCandidates(root, t) {
   }
 
   const walkDir = (dirRel, absDir, depth = 0) => {
+    if (limitHit) return;
     if (depth > ROM_MAX_DIR_DEPTH) {
       addUnverifiable(dirRel, 'max-depth', t('rom.unverifiableMaxDepth', { dir: dirRel, depth: ROM_MAX_DIR_DEPTH }));
       return;
     }
-    let ents;
+    let dir;
     try {
-      ents = fs.readdirSync(absDir, { withFileTypes: true });
+      dir = fs.opendirSync(absDir);
     } catch (e) {
       addUnverifiable(dirRel, 'unreadable', e.message);
       return;
     }
-    for (const ent of ents) {
-      if (ent.name === '.DS_Store' || ent.name === 'Thumbs.db') continue;
-      const childRel = `${dirRel}/${ent.name}`;
-      const childAbs = path.join(absDir, ent.name);
-      if (ent.isSymbolicLink()) {
-        addUnverifiable(childRel, 'unsafe-path', `Symlink inside ROM directory: ${childRel}`);
-        continue;
+    try {
+      let ent;
+      while ((ent = dir.readSync()) !== null) {
+        if (ent.name === '.DS_Store' || ent.name === 'Thumbs.db') continue;
+        entriesSeen++;
+        if (entriesSeen > maxEntries) {
+          limitHit = true;
+          addUnverifiable(dirRel, 'max-entries', t('rom.unverifiableMaxEntries', { dir: dirRel, max: maxEntries }));
+          break;
+        }
+        const childRel = `${dirRel}/${ent.name}`;
+        const childAbs = path.join(absDir, ent.name);
+        if (ent.isSymbolicLink()) {
+          addUnverifiable(childRel, 'unsafe-path', `Symlink inside ROM directory: ${childRel}`);
+          continue;
+        }
+        let st;
+        try {
+          st = fs.lstatSync(childAbs);
+        } catch (e) {
+          addUnverifiable(childRel, 'unreadable', e.message);
+          continue;
+        }
+        if (st.isSymbolicLink()) {
+          addUnverifiable(childRel, 'unsafe-path', `Symlink inside ROM directory: ${childRel}`);
+        } else if (st.isDirectory()) {
+          walkDir(childRel, childAbs, depth + 1);
+          if (limitHit) break;
+        } else if (st.isFile()) {
+          safeSet.add(childRel);
+        } else {
+          addUnverifiable(childRel, 'special-file', t('rom.unverifiableSpecialFile', { file: childRel }));
+        }
       }
-      let st;
+    } catch (e) {
+      addUnverifiable(dirRel, 'unreadable', e.message);
+    } finally {
       try {
-        st = fs.lstatSync(childAbs);
-      } catch (e) {
-        addUnverifiable(childRel, 'unreadable', e.message);
-        continue;
-      }
-      if (st.isSymbolicLink()) {
-        addUnverifiable(childRel, 'unsafe-path', `Symlink inside ROM directory: ${childRel}`);
-      } else if (st.isDirectory()) {
-        walkDir(childRel, childAbs, depth + 1);
-      } else if (st.isFile()) {
-        safeSet.add(childRel);
-      } else {
-        addUnverifiable(childRel, 'special-file', t('rom.unverifiableSpecialFile', { file: childRel }));
+        dir.closeSync();
+      } catch {
+        /* already closed */
       }
     }
   };
 
   for (const dirRel of ROM_POLICY_DIRS) {
+    if (limitHit) break;
     const absDir = path.join(root, ...dirRel.split('/'));
     try {
       fs.lstatSync(absDir);
@@ -159,12 +190,12 @@ function collectRomLockedCandidates(root, t) {
 /**
  * Returns every existing regular locked ROM file relative path (`ROM_POLICY_FILES` + `workflows/` + `templates/`).
  */
-export function listRomLockedRelPaths(root, t = tFor(root)) {
-  return collectRomLockedCandidates(root, t).relPaths;
+export function listRomLockedRelPaths(root, t = tFor(root), opts = {}) {
+  return collectRomLockedCandidates(root, t, opts).relPaths;
 }
 
-function hashRomPolicies(root, t, { maxBytes = ROM_MAX_HASH_BYTES } = {}) {
-  const { relPaths, unverifiable } = collectRomLockedCandidates(root, t);
+function hashRomPolicies(root, t, { maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES } = {}) {
+  const { relPaths, unverifiable } = collectRomLockedCandidates(root, t, { maxEntries });
   const entries = [];
   for (const rel of relPaths) {
     const parts = rel.split('/');
@@ -210,9 +241,9 @@ function hashRomPolicies(root, t, { maxBytes = ROM_MAX_HASH_BYTES } = {}) {
  * in `.cache/rom-baseline.json` (outside `.tmp/` scratch space) with a mandatory self-integrity digest.
  * Fail-closed: refuses to record a partial baseline if any locked ROM file is unreadable, oversized, or unsafe.
  */
-export function recordRomBaseline(root, { now = new Date(), lockBaseline = null, maxBytes = ROM_MAX_HASH_BYTES } = {}) {
+export function recordRomBaseline(root, { now = new Date(), lockBaseline = null, maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES } = {}) {
   const t = tFor(root);
-  const { entries: hashed, unverifiable } = hashRomPolicies(root, t, { maxBytes });
+  const { entries: hashed, unverifiable } = hashRomPolicies(root, t, { maxBytes, maxEntries });
   if (unverifiable.length > 0) {
     throw new Error(t('rom.baselineRefusedUnverifiable', { files: unverifiable.map((u) => `${u.relPath} (${u.reason})`).join(', ') }));
   }
@@ -250,9 +281,9 @@ export function recordRomBaseline(root, { now = new Date(), lockBaseline = null,
  *   - 'no-baseline' : no baseline recorded yet and zero unverifiable ROM files (verified=false, ok=false)
  *   - 'verified'    : baseline valid and EVERY locked ROM file verified with zero tampered/missing/untracked/unverifiable files (verified=true, ok=true)
  */
-export function verifyRomIntegrity(root, { maxBytes = ROM_MAX_HASH_BYTES } = {}) {
+export function verifyRomIntegrity(root, { maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES } = {}) {
   const t = tFor(root);
-  const { entries: live, unverifiable } = hashRomPolicies(root, t, { maxBytes });
+  const { entries: live, unverifiable } = hashRomPolicies(root, t, { maxBytes, maxEntries });
   let baseline = null;
   let baselinePresent = false;
   let baselineCorrupt = false;
