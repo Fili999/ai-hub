@@ -1970,6 +1970,8 @@
   "rom.unverifiableMaxEntries": "ROM scan exceeded the global entry limit ({max}) while inspecting \"{dir}\"; remaining entries were not verified.",
   "rom.unverifiableSpecialFile": "ROM path \"{file}\" is a special non-regular file (e.g. FIFO, socket, or device) and cannot be verified.",
   "rom.baselineRefusedUnverifiable": "Cannot record ROM baseline while unverifiable ROM file(s) exist: {files}.",
+  "rom.lockRefusedUnverifiable": "Cannot lock ROM files while scan is incomplete or unverifiable ROM entries exist (no files were modified): {files}.",
+  "rom.unlockRefusedUnverifiable": "Cannot unlock ROM files while scan is incomplete or unverifiable ROM entries exist (no files were modified): {files}.",
   "rom.baselineCorrupt": "ROM integrity baseline \"{file}\" is unreadable, malformed, missing its checksum, or failed verification.",
   "rom.unlockConfirmNeeded": "Explicit confirmation (--confirm) is required to unlock OS read-only ROM files.",
   "permissions.ramPrivate": "Access denied: RAM session \"{session}\" is private to its owning agent and allowlisted peers.",

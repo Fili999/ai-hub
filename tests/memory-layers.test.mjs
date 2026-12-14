@@ -523,14 +523,18 @@ test('ROM special non-regular file (socket) is flagged unverifiable and marks in
   }
 });
 
-test('ROM max-entries limit: directory exceeding ROM_MAX_ENTRIES stops streaming, flags max-entries unverifiable, and marks incomplete', () => {
+test('ROM max-entries limit: directory exceeding ROM_MAX_ENTRIES stops streaming, clamps Infinity, and prevents partial lock/unlock', () => {
   const root = makeHub();
   write(root, 'AGENTS.md', '# Policy\n');
   const wfDir = path.join(root, 'workflows');
   fs.mkdirSync(wfDir, { recursive: true });
   for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(wfDir, `w-${i}.md`), `# W${i}\n`);
 
-  // 1. Tight custom cap stops immediately at maxEntries and refuses partial baseline
+  const isReadOnly = (p) => (fs.lstatSync(p).mode & 0o222) === 0;
+  const agentsAbs = path.join(root, 'AGENTS.md');
+  const firstWfAbs = path.join(wfDir, 'w-0.md');
+
+  // 1. Tight custom cap stops immediately at maxEntries and refuses partial baseline / lock
   const rSmall = verifyRomIntegrity(root, { maxEntries: 5 });
   assert.equal(rSmall.status, 'incomplete');
   assert.equal(rSmall.verified, false);
@@ -538,8 +542,10 @@ test('ROM max-entries limit: directory exceeding ROM_MAX_ENTRIES stops streaming
   assert.ok(rSmall.unverifiable.some((u) => u.reason === 'max-entries'));
   assert.ok(rSmall.checkedCount <= 5, 'bounded number of hashed files');
   assert.throws(() => recordRomBaseline(root, { maxEntries: 5 }), /unverifiable/i);
+  assert.throws(() => lockRomFiles(root, { recordBaseline: false, maxEntries: 5 }), /no files were modified/i);
+  assert.equal(isReadOnly(agentsAbs), false, 'preflight refusal left AGENTS.md untouched');
 
-  // 2. Real directory exceeding default ROM_MAX_ENTRIES (2000) triggers max-entries and CLI exit code 1
+  // 2. Real directory exceeding default ROM_MAX_ENTRIES (2000)
   for (let i = 12; i < ROM_MAX_ENTRIES + 5; i++) {
     fs.writeFileSync(path.join(wfDir, `w-${i}.md`), 'x');
   }
@@ -548,6 +554,36 @@ test('ROM max-entries limit: directory exceeding ROM_MAX_ENTRIES stops streaming
   assert.equal(rDefault.verified, false);
   assert.ok(rDefault.unverifiable.some((u) => u.reason === 'max-entries'));
   assert.ok(memoryArchitectureProblems(root).some((p) => p.level === 'error' && /max-entries/i.test(p.message)));
+
+  // 3. Passing maxEntries: Infinity or > ROM_MAX_ENTRIES CANNOT bypass the global cap
+  for (const bypassVal of [Infinity, 100_000, -1, Number.NaN]) {
+    const rBypass = verifyRomIntegrity(root, { maxEntries: bypassVal });
+    assert.equal(rBypass.status, 'incomplete', `maxEntries=${bypassVal} cannot bypass ROM_MAX_ENTRIES`);
+    assert.ok(rBypass.unverifiable.some((u) => u.reason === 'max-entries'));
+    assert.ok(rBypass.checkedCount <= ROM_MAX_ENTRIES);
+  }
+
+  // 4. lockRomFiles (both with and without recordBaseline) refuses BEFORE locking ANY file (no partial lock!)
+  assert.throws(() => lockRomFiles(root, { recordBaseline: true }), /no files were modified/i);
+  assert.throws(() => lockRomFiles(root, { recordBaseline: false }), /no files were modified/i);
+  assert.equal(isReadOnly(agentsAbs), false, 'AGENTS.md was NOT partially locked');
+  assert.equal(isReadOnly(firstWfAbs), false, 'workflows/w-0.md was NOT partially locked');
+  assert.equal(run('memory.mjs', ['rom', 'lock'], { root }).code, 2);
+  assert.equal(isReadOnly(agentsAbs), false);
+
+  // 5. unlockRomFiles also refuses partial unlock when ROM exceeds ROM_MAX_ENTRIES
+  //    Simulate AGENTS.md already locked, then attempt unlock while >2000 files exist -> AGENTS.md stays locked
+  fs.chmodSync(agentsAbs, 0o444);
+  try {
+    assert.throws(() => unlockRomFiles(root, { confirm: true }), /no files were modified/i);
+    assert.equal(isReadOnly(agentsAbs), true, 'AGENTS.md was NOT partially unlocked while scan incomplete');
+    assert.equal(run('memory.mjs', ['rom', 'unlock', '--confirm'], { root }).code, 2);
+    assert.equal(isReadOnly(agentsAbs), true);
+  } finally {
+    fs.chmodSync(agentsAbs, 0o644);
+  }
+
+  // 6. CLI verify exits 1 with complete JSON output
   const cli = run('memory.mjs', ['rom', 'verify', '--json'], { root });
   assert.equal(cli.code, 1);
   assert.equal(JSON.parse(cli.out).status, 'incomplete');

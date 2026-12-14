@@ -27,6 +27,22 @@ export const ROM_MAX_DIR_DEPTH = 6;
 export const ROM_MAX_ENTRIES = 2000;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
+/** Clamps caller-supplied maxEntries strictly to [1, ROM_MAX_ENTRIES] so Infinity/huge values cannot bypass the global cap. */
+function clampRomMaxEntries(raw) {
+  if (raw === undefined || raw === null) return ROM_MAX_ENTRIES;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return ROM_MAX_ENTRIES;
+  return Math.min(Math.floor(n), ROM_MAX_ENTRIES);
+}
+
+/** Clamps caller-supplied maxBytes strictly to [1, ROM_MAX_HASH_BYTES]. */
+function clampRomMaxBytes(raw) {
+  if (raw === undefined || raw === null) return ROM_MAX_HASH_BYTES;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1) return ROM_MAX_HASH_BYTES;
+  return Math.min(Math.floor(n), ROM_MAX_HASH_BYTES);
+}
+
 const isOsReadOnly = (st) => (st.mode & 0o222) === 0;
 
 function sha256Text(text) {
@@ -67,6 +83,7 @@ function validateBaselineDoc(parsed) {
  * so huge directories cannot exhaust memory and always flag `unverifiable` (`max-entries`).
  */
 function collectRomLockedCandidates(root, t, { maxEntries = ROM_MAX_ENTRIES } = {}) {
+  const effectiveMaxEntries = clampRomMaxEntries(maxEntries);
   const safeSet = new Set();
   const unverifiable = [];
   const seenUnverifiable = new Set();
@@ -90,9 +107,9 @@ function collectRomLockedCandidates(root, t, { maxEntries = ROM_MAX_ENTRIES } = 
       continue;
     }
     entriesSeen++;
-    if (entriesSeen > maxEntries) {
+    if (entriesSeen > effectiveMaxEntries) {
       limitHit = true;
-      addUnverifiable(rel, 'max-entries', t('rom.unverifiableMaxEntries', { dir: rel, max: maxEntries }));
+      addUnverifiable(rel, 'max-entries', t('rom.unverifiableMaxEntries', { dir: rel, max: effectiveMaxEntries }));
       break;
     }
     try {
@@ -122,9 +139,9 @@ function collectRomLockedCandidates(root, t, { maxEntries = ROM_MAX_ENTRIES } = 
       while ((ent = dir.readSync()) !== null) {
         if (ent.name === '.DS_Store' || ent.name === 'Thumbs.db') continue;
         entriesSeen++;
-        if (entriesSeen > maxEntries) {
+        if (entriesSeen > effectiveMaxEntries) {
           limitHit = true;
-          addUnverifiable(dirRel, 'max-entries', t('rom.unverifiableMaxEntries', { dir: dirRel, max: maxEntries }));
+          addUnverifiable(dirRel, 'max-entries', t('rom.unverifiableMaxEntries', { dir: dirRel, max: effectiveMaxEntries }));
           break;
         }
         const childRel = `${dirRel}/${ent.name}`;
@@ -195,7 +212,9 @@ export function listRomLockedRelPaths(root, t = tFor(root), opts = {}) {
 }
 
 function hashRomPolicies(root, t, { maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES } = {}) {
-  const { relPaths, unverifiable } = collectRomLockedCandidates(root, t, { maxEntries });
+  const effectiveMaxBytes = clampRomMaxBytes(maxBytes);
+  const effectiveMaxEntries = clampRomMaxEntries(maxEntries);
+  const { relPaths, unverifiable } = collectRomLockedCandidates(root, t, { maxEntries: effectiveMaxEntries });
   const entries = [];
   for (const rel of relPaths) {
     const parts = rel.split('/');
@@ -207,17 +226,17 @@ function hashRomPolicies(root, t, { maxBytes = ROM_MAX_HASH_BYTES, maxEntries = 
       continue;
     }
     if (!info || !info.stat.isFile()) continue;
-    if (info.stat.size > maxBytes) {
+    if (info.stat.size > effectiveMaxBytes) {
       unverifiable.push({
         relPath: rel,
         reason: 'oversized',
-        message: t('rom.unverifiableOversized', { file: rel, size: info.stat.size, max: maxBytes }),
+        message: t('rom.unverifiableOversized', { file: rel, size: info.stat.size, max: effectiveMaxBytes }),
         size: info.stat.size,
       });
       continue;
     }
     try {
-      const r = readFileSafe(root, parts, { maxBytes, truncate: false, t });
+      const r = readFileSafe(root, parts, { maxBytes: effectiveMaxBytes, truncate: false, t });
       entries.push({
         relPath: rel,
         size: info.stat.size,
@@ -405,52 +424,105 @@ export function verifyRomIntegrity(root, { maxBytes = ROM_MAX_HASH_BYTES, maxEnt
   };
 }
 
+function applyChmodWithRollback(targets, targetMode) {
+  const applied = [];
+  try {
+    for (const item of targets) {
+      fs.chmodSync(item.absPath, targetMode);
+      applied.push(item);
+    }
+    return applied;
+  } catch (err) {
+    const rollbackFailed = [];
+    for (const item of [...applied].reverse()) {
+      try {
+        fs.chmodSync(item.absPath, item.prevMode);
+      } catch (rbErr) {
+        rollbackFailed.push({ relPath: item.rel, message: rbErr.message });
+      }
+    }
+    if (rollbackFailed.length) {
+      err.partial = { applied: applied.map((x) => x.rel), rollbackFailed };
+    }
+    throw err;
+  }
+}
+
 /**
  * Opt-in OS-level read-only lock (0o444 on POSIX, FILE_ATTRIBUTE_READONLY on Windows) for all locked ROM files
  * (`ROM_POLICY_FILES` + `workflows/` + `templates/`) and the baseline file itself.
- * Guards against accidental edits by native tools; does not stop a hostile same-UID process that unlinks/replaces files.
+ * All-or-nothing preflight: completes full scan and confirms zero `unverifiable` entries BEFORE mutating any file mode,
+ * with rollback if any chmod or baseline write fails partway through.
  */
-export function lockRomFiles(root, { recordBaseline = true, now = new Date() } = {}) {
+export function lockRomFiles(root, { recordBaseline = true, now = new Date(), maxBytes = ROM_MAX_HASH_BYTES, maxEntries = ROM_MAX_ENTRIES } = {}) {
   const t = tFor(root);
-  const locked = [];
-  for (const rel of listRomLockedRelPaths(root, t)) {
+  const effectiveMaxEntries = clampRomMaxEntries(maxEntries);
+  const effectiveMaxBytes = clampRomMaxBytes(maxBytes);
+
+  // Preflight: refuse before changing ANY file permission if scan is incomplete or any file is unverifiable
+  const preflight = recordBaseline
+    ? hashRomPolicies(root, t, { maxBytes: effectiveMaxBytes, maxEntries: effectiveMaxEntries })
+    : collectRomLockedCandidates(root, t, { maxEntries: effectiveMaxEntries });
+  if (preflight.unverifiable.length > 0) {
+    throw new Error(t('rom.lockRefusedUnverifiable', { files: preflight.unverifiable.map((u) => `${u.relPath} (${u.reason})`).join(', ') }));
+  }
+
+  const relList = recordBaseline ? preflight.entries.map((e) => e.relPath) : preflight.relPaths;
+  const targets = [];
+  for (const rel of relList) {
     const info = safeStat(root, rel.split('/'), { t });
     if (!info || !info.stat.isFile()) continue;
-    fs.chmodSync(info.path, 0o444);
-    locked.push(rel);
+    targets.push({ rel, absPath: info.path, prevMode: info.stat.mode & 0o777 });
   }
-  const baseline = recordBaseline ? recordRomBaseline(root, { now, lockBaseline: true }) : null;
-  if (!recordBaseline) {
-    try {
-      const baseInfo = safeStat(root, [...ROM_BASELINE_PARTS], { t });
-      if (baseInfo && baseInfo.stat.isFile()) fs.chmodSync(baseInfo.path, 0o444);
-    } catch {
-      /* no baseline yet */
+
+  // Record baseline before locking files if requested so baseline write failure leaves file modes untouched
+  const baseline = recordBaseline ? recordRomBaseline(root, { now, lockBaseline: false, maxBytes: effectiveMaxBytes, maxEntries: effectiveMaxEntries }) : null;
+  try {
+    const baseInfo = safeStat(root, [...ROM_BASELINE_PARTS], { t });
+    if (baseInfo && baseInfo.stat.isFile()) {
+      targets.push({ rel: ROM_BASELINE_PARTS.join('/'), absPath: baseInfo.path, prevMode: baseInfo.stat.mode & 0o777, isBaseline: true });
     }
+  } catch {
+    /* no baseline file present when recordBaseline is false */
   }
+
+  const applied = applyChmodWithRollback(targets, 0o444);
+  const locked = applied.filter((x) => !x.isBaseline).map((x) => x.rel);
+  if (baseline) baseline.baselineLocked = applied.some((x) => x.isBaseline);
   return { locked, baseline };
 }
 
 /**
  * Restores owner write permission (0o644) on all locked ROM files and the baseline file after explicit confirmation.
+ * All-or-nothing preflight: refuses partial unlock if ROM scan hits `max-entries`, `max-depth`, or other unverifiable entries.
  */
-export function unlockRomFiles(root, { confirm = false } = {}) {
+export function unlockRomFiles(root, { confirm = false, maxEntries = ROM_MAX_ENTRIES } = {}) {
   const t = tFor(root);
   if (confirm !== true) throw new Error(t('rom.unlockConfirmNeeded'));
-  const unlocked = [];
-  for (const rel of listRomLockedRelPaths(root, t)) {
+  const effectiveMaxEntries = clampRomMaxEntries(maxEntries);
+
+  const { relPaths, unverifiable } = collectRomLockedCandidates(root, t, { maxEntries: effectiveMaxEntries });
+  if (unverifiable.length > 0) {
+    throw new Error(t('rom.unlockRefusedUnverifiable', { files: unverifiable.map((u) => `${u.relPath} (${u.reason})`).join(', ') }));
+  }
+
+  const targets = [];
+  for (const rel of relPaths) {
     const info = safeStat(root, rel.split('/'), { t });
     if (!info || !info.stat.isFile()) continue;
-    fs.chmodSync(info.path, 0o644);
-    unlocked.push(rel);
+    targets.push({ rel, absPath: info.path, prevMode: info.stat.mode & 0o777 });
   }
   try {
     const baseInfo = safeStat(root, [...ROM_BASELINE_PARTS], { t });
-    if (baseInfo && baseInfo.stat.isFile()) fs.chmodSync(baseInfo.path, 0o644);
+    if (baseInfo && baseInfo.stat.isFile()) {
+      targets.push({ rel: ROM_BASELINE_PARTS.join('/'), absPath: baseInfo.path, prevMode: baseInfo.stat.mode & 0o777, isBaseline: true });
+    }
   } catch {
     /* ignore missing baseline */
   }
-  return { unlocked };
+
+  const applied = applyChmodWithRollback(targets, 0o644);
+  return { unlocked: applied.filter((x) => !x.isBaseline).map((x) => x.rel) };
 }
 
 function inspectFileList(root, relFiles, kind, t) {
