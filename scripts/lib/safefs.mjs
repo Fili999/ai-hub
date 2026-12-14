@@ -11,12 +11,14 @@
 //      for a symlink between the check and the open: if it happens the write is refused and undone.
 //
 // Zero dependencies, same behaviour on Windows, macOS and Linux.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tFor } from './i18n.mjs';
 
 export class UnsafePathError extends Error {}
 
+export const DEFAULT_MAX_BYTES = 256 * 1024;
 const NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
 const lstatOrNull = (p) => {
@@ -197,4 +199,139 @@ export function assertContained(root, base, target, { t = tFor() } = {}) {
     if (st?.isSymbolicLink() && i < chain.length - 1) throw new UnsafePathError(t('safefs.isSymlink', { segment: seg }));
   });
   return targetAbs;
+}
+
+/**
+ * Safely stats an entry at root/parts without following any symbolic link or junction along the path.
+ * Throws UnsafePathError if any component is a link or outside root; returns null if missing.
+ */
+export function safeStat(root, parts, { t = tFor() } = {}) {
+  if (!parts.length) {
+    const canon = fs.realpathSync(root);
+    return { path: canon, stat: fs.lstatSync(canon) };
+  }
+  let dir;
+  try {
+    dir = safeDir(root, parts.slice(0, -1), { t });
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  const target = path.join(dir, parts.at(-1));
+  const st = lstatOrNull(target);
+  if (!st) return null;
+  if (st.isSymbolicLink()) throw new UnsafePathError(t('safefs.isSymlink', { segment: parts.at(-1) }));
+  if (fs.realpathSync(target) !== target) throw new UnsafePathError(t('safefs.isSymlink', { segment: parts.at(-1) }));
+  return { path: target, stat: st };
+}
+
+/**
+ * Safely reads a regular file at root/parts without following symlinks or junctions (including intermediate folders).
+ * Enforces `maxBytes`: when `truncate` is false and file exceeds `maxBytes`, throws UnsafePathError (code EFBIG);
+ * when `truncate` is true, reads up to `maxBytes` bytes and sets `truncated: true`.
+ */
+export function readFileSafe(root, parts, { maxBytes = DEFAULT_MAX_BYTES, truncate = false, encoding = 'utf8', t = tFor() } = {}) {
+  const dir = safeDir(root, parts.slice(0, -1), { t });
+  const file = path.join(dir, parts.at(-1));
+  const st = lstatOrNull(file);
+  if (!st) throw Object.assign(new UnsafePathError(t('safefs.notFound', { segment: parts.at(-1) })), { code: 'ENOENT' });
+  if (st.isSymbolicLink()) throw new UnsafePathError(t('safefs.isSymlink', { segment: parts.at(-1) }));
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW);
+  } catch (e) {
+    if (e.code === 'ELOOP') throw new UnsafePathError(t('safefs.isSymlink', { segment: parts.at(-1) }));
+    throw e;
+  }
+  try {
+    if (!sameFile(fd, file)) throw new UnsafePathError(t('safefs.raceDetected'));
+    const info = fs.fstatSync(fd);
+    if (!info.isFile()) throw new UnsafePathError(t('safefs.notFile'));
+    if (info.size > maxBytes && !truncate) {
+      throw Object.assign(new UnsafePathError(t('safefs.fileTooLarge', { size: info.size, max: maxBytes })), { code: 'EFBIG' });
+    }
+    const toRead = Math.min(info.size, maxBytes);
+    const buf = Buffer.alloc(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = fs.readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const slice = offset === toRead ? buf : buf.subarray(0, offset);
+    return {
+      file,
+      content: encoding ? slice.toString(encoding) : slice,
+      size: info.size,
+      bytesRead: offset,
+      truncated: info.size > maxBytes,
+      mtimeMs: Math.round(info.mtimeMs),
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Safely writes a file at root/parts with size limits and symlink/junction/hardlink/TOCTOU protection.
+ * When `overwrite` is false (default), delegates to createFileExclusive (fails with EEXIST if present).
+ * When `overwrite` is true, atomically writes to a sibling temporary file inside the verified canonical
+ * directory and renames it into place after confirming the target is not a symlink or multi-hardlink file.
+ */
+export function writeFileSafe(root, parts, data, { overwrite = false, maxBytes = DEFAULT_MAX_BYTES, hooks = {}, t = tFor() } = {}) {
+  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : Buffer.from(data);
+  if (buf.length > maxBytes) {
+    throw Object.assign(new UnsafePathError(t('safefs.fileTooLarge', { size: buf.length, max: maxBytes })), { code: 'EFBIG' });
+  }
+  if (!overwrite) return createFileExclusive(root, parts, buf, { hooks, t });
+
+  const dir = safeDir(root, parts.slice(0, -1), { create: true, t });
+  const file = path.join(dir, parts.at(-1));
+  const existing = lstatOrNull(file);
+  if (existing) {
+    if (existing.isSymbolicLink()) throw new UnsafePathError(t('safefs.isSymlink', { segment: parts.at(-1) }));
+    if (!existing.isFile()) throw new UnsafePathError(t('safefs.notFile'));
+    if (existing.nlink > 1) throw new UnsafePathError(t('safefs.hardLink'));
+  }
+
+  const tmpName = `.${parts.at(-1)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const tmp = path.join(dir, tmpName);
+  hooks.beforeOpen?.(file);
+  let fd;
+  try {
+    fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, 0o644);
+  } catch (e) {
+    if (e.code === 'ELOOP') throw new UnsafePathError(t('safefs.isSymlink', { segment: tmpName }));
+    throw e;
+  }
+  try {
+    if (!sameFile(fd, tmp)) {
+      undoCreated(fd, tmp);
+      throw new UnsafePathError(t('safefs.raceDetected'));
+    }
+    fs.writeSync(fd, buf);
+  } catch (e) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      /* ignore */
+    }
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+  fs.closeSync(fd);
+
+  try {
+    // Re-verify parent directory and target before atomic rename (closes TOCTOU window)
+    if (fs.realpathSync(dir) !== dir) throw new UnsafePathError(t('safefs.raceDetected'));
+    const cur = lstatOrNull(file);
+    if (cur && (cur.isSymbolicLink() || !cur.isFile() || cur.nlink > 1)) {
+      throw new UnsafePathError(cur.isSymbolicLink() ? t('safefs.isSymlink', { segment: parts.at(-1) }) : cur.nlink > 1 ? t('safefs.hardLink') : t('safefs.notFile'));
+    }
+    fs.renameSync(tmp, file);
+    return file;
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 }

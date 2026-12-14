@@ -1,0 +1,641 @@
+// RAM — Temporary, session-isolated working memory stored in .tmp/ram/ (Git-ignored).
+// Holds task scratchpads, intermediate outputs, and local retrieval telemetry without polluting Git
+// or dumping large working blobs into LLM context. Uses safefs.mjs for every read/write/delete and
+// memorySecret() to block accidental credential storage.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { readSettings } from './settings.mjs';
+import { memorySecret } from './memory.mjs';
+import { estimateTokens } from './usage.mjs';
+import { PermissionError, parseRetentionHours } from './permissions.mjs';
+import {
+  UnsafePathError,
+  appendFileSafe,
+  assertContained,
+  readFileSafe,
+  relParts,
+  safeDir,
+  safeStat,
+  writeFileSafe,
+} from './safefs.mjs';
+import { stems } from './text.mjs';
+import { tFor } from './i18n.mjs';
+
+export const RAM_REL_DIR = '.tmp/ram';
+export const RAM_PARTS = Object.freeze(['.tmp', 'ram']);
+export const RAM_META_FILE = '_meta.json';
+export const RAM_TELEMETRY_FILE = '_telemetry.json';
+export const RAM_MAX_BYTES = 256 * 1024;
+export const RAM_MAX_SESSIONS = 100;
+export const RAM_MAX_ENTRIES_PER_SESSION = 100;
+export const AGENT_STATUSES = Object.freeze(['idle', 'running', 'waiting_question', 'blocked', 'done']);
+const SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const TELEMETRY_LIMIT = 50;
+const MAX_EVENTS = 30;
+const MAX_QUESTIONS = 25;
+
+export class RamError extends Error {}
+
+function guarded(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof UnsafePathError) throw new RamError(e.message);
+    throw e;
+  }
+}
+
+/** Validates a RAM session identifier (single path segment, no traversal). */
+export function checkSessionId(sessionId, t = tFor()) {
+  const id = String(sessionId ?? '').trim();
+  if (!SESSION_RE.test(id) || id.includes('..') || id.startsWith('_') || id.startsWith('.')) {
+    throw new RamError(t('ram.badSession', { id: id.slice(0, 60) }));
+  }
+  return id;
+}
+
+/** Validates a relative entry path inside a RAM session. */
+export function checkEntryParts(entryPath, t = tFor()) {
+  let parts;
+  try {
+    parts = relParts(entryPath, t);
+  } catch (e) {
+    throw new RamError(e.message);
+  }
+  if (parts.length > 3) throw new RamError(t('ram.pathTooDeep'));
+  if (parts[0] === RAM_META_FILE || parts.some((p) => p.startsWith('.'))) {
+    throw new RamError(t('ram.reservedName', { name: parts.join('/') }));
+  }
+  return parts;
+}
+
+function assertRamEnabled(root, settings, t) {
+  const s = settings ?? readSettings(root);
+  if (s['memory.ramEnabled'] === false) throw new PermissionError(t('permissions.ramDisabled'), 'RAM_DISABLED');
+  return s;
+}
+
+function readMeta(root, sessionId, t) {
+  try {
+    const r = readFileSafe(root, [...RAM_PARTS, sessionId, RAM_META_FILE], { maxBytes: 32 * 1024, t });
+    const parsed = JSON.parse(r.content);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMeta(root, sessionId, patch, now, t) {
+  const prev = readMeta(root, sessionId, t);
+  const iso = now.toISOString();
+  const nextStatus = patch.status !== undefined && AGENT_STATUSES.includes(patch.status) ? patch.status : (AGENT_STATUSES.includes(prev.status) ? prev.status : 'running');
+  const prevEvents = Array.isArray(prev.events) ? prev.events : [];
+  const nextEvents = patch.appendEvent ? [...prevEvents, { at: iso, ...patch.appendEvent }].slice(-MAX_EVENTS) : prevEvents;
+  const nextQuestions = Array.isArray(patch.questions) ? patch.questions.slice(-MAX_QUESTIONS) : (Array.isArray(prev.questions) ? prev.questions : []);
+  const rawProgress = patch.progress !== undefined ? patch.progress : prev.progress;
+  const progress = Number.isFinite(Number(rawProgress)) && rawProgress !== null && rawProgress !== ''
+    ? Math.max(0, Math.min(100, Math.round(Number(rawProgress))))
+    : null;
+  const next = {
+    version: 1,
+    sessionId,
+    createdAt: prev.createdAt ?? iso,
+    updatedAt: iso,
+    task: patch.task !== undefined ? String(patch.task).slice(0, 200) : (prev.task ?? ''),
+    agent: patch.agent !== undefined ? String(patch.agent).slice(0, 80) : (prev.agent ?? ''),
+    project: patch.project !== undefined ? String(patch.project).slice(0, 60) : (prev.project ?? ''),
+    status: nextStatus,
+    currentStep: patch.currentStep !== undefined ? String(patch.currentStep).slice(0, 240) : (prev.currentStep ?? ''),
+    progress,
+    model: patch.model !== undefined ? String(patch.model).slice(0, 120) : (prev.model ?? ''),
+    ttlHours: Number.isFinite(patch.ttlHours) && patch.ttlHours > 0 ? patch.ttlHours : (prev.ttlHours ?? null),
+    events: nextEvents,
+    questions: nextQuestions,
+  };
+  guarded(() => writeFileSafe(root, [...RAM_PARTS, sessionId, RAM_META_FILE], JSON.stringify(next, null, 2) + '\n', { overwrite: true, maxBytes: 64 * 1024, t }));
+  return next;
+}
+
+function listSessionEntries(dir, prefix = '', depth = 0, out = []) {
+  if (depth > 3 || out.length >= RAM_MAX_ENTRIES_PER_SESSION) return out;
+  let ents;
+  try {
+    ents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const ent of ents) {
+    if (out.length >= RAM_MAX_ENTRIES_PER_SESSION) break;
+    if (ent.isSymbolicLink() || ent.name.startsWith('.') || (depth === 0 && ent.name === RAM_META_FILE)) continue;
+    const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      listSessionEntries(full, rel, depth + 1, out);
+    } else if (ent.isFile()) {
+      try {
+        const st = fs.lstatSync(full);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          out.push({
+            name: rel,
+            size: st.size,
+            tokensEstimate: estimateTokens(st.size),
+            mtimeMs: Math.round(st.mtimeMs),
+          });
+        }
+      } catch {
+        /* removed concurrently */
+      }
+    }
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Ensures an isolated RAM session directory exists and updates its metadata. */
+export function createRamSession(root, sessionId, { task = '', agent = '', ttlHours = null, now = new Date(), settings = null } = {}) {
+  const t = tFor(root);
+  assertRamEnabled(root, settings, t);
+  const id = checkSessionId(sessionId, t);
+  guarded(() => safeDir(root, [...RAM_PARTS, id], { create: true, t }));
+  const meta = writeMeta(root, id, { task, agent, ttlHours }, now, t);
+  return { sessionId: id, vpath: `/memory/ram/${id}`, relPath: `${RAM_REL_DIR}/${id}`, meta };
+}
+
+/** Lists active RAM sessions with entry counts, byte/token estimates and expiration status. */
+export function listRamSessions(root, { retentionHours = null, now = new Date() } = {}) {
+  const t = tFor(root);
+  const settings = readSettings(root);
+  const defaultTtl = retentionHours ?? parseRetentionHours(settings['memory.ramRetention']);
+  const stat = guarded(() => safeStat(root, RAM_PARTS, { t }));
+  if (!stat || !stat.stat.isDirectory()) return [];
+
+  const sessions = [];
+  let ents;
+  try {
+    ents = fs.readdirSync(stat.path, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const ent of ents) {
+    if (sessions.length >= RAM_MAX_SESSIONS) break;
+    if (ent.isSymbolicLink() || !ent.isDirectory() || ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
+    if (!SESSION_RE.test(ent.name)) continue;
+    const sessionDir = path.join(stat.path, ent.name);
+    let st;
+    try {
+      st = fs.lstatSync(sessionDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const meta = readMeta(root, ent.name, t);
+    const entries = listSessionEntries(sessionDir);
+    const bytes = entries.reduce((s, e) => s + e.size, 0);
+    const latestEntryMs = entries.reduce((m, e) => Math.max(m, e.mtimeMs), 0);
+    const metaMs = meta.updatedAt ? Date.parse(meta.updatedAt) : NaN;
+    const updatedMs = Number.isFinite(metaMs) ? metaMs : Math.max(latestEntryMs, Math.round(st.mtimeMs));
+    const ttl = Number.isFinite(meta.ttlHours) && meta.ttlHours > 0 ? meta.ttlHours : defaultTtl;
+    const expiresAtMs = updatedMs + ttl * 3600 * 1000;
+    const questions = Array.isArray(meta.questions) ? meta.questions : [];
+    const events = Array.isArray(meta.events) ? meta.events : [];
+    const openQuestionsCount = questions.filter((q) => q.status === 'open').length;
+    sessions.push({
+      sessionId: ent.name,
+      vpath: `/memory/ram/${ent.name}`,
+      relPath: `${RAM_REL_DIR}/${ent.name}`,
+      task: meta.task ?? '',
+      agent: meta.agent ?? '',
+      project: meta.project ?? '',
+      status: AGENT_STATUSES.includes(meta.status) ? meta.status : (openQuestionsCount > 0 ? 'waiting_question' : 'running'),
+      currentStep: meta.currentStep ?? '',
+      progress: Number.isFinite(meta.progress) ? meta.progress : null,
+      model: meta.model ?? '',
+      events,
+      questions,
+      openQuestionsCount,
+      createdAt: meta.createdAt ?? new Date(Math.round(st.birthtimeMs || updatedMs)).toISOString(),
+      updatedAt: new Date(updatedMs).toISOString(),
+      ttlHours: ttl,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      expired: now.getTime() >= expiresAtMs,
+      entryCount: entries.length,
+      bytes,
+      estimatedTokens: estimateTokens(bytes),
+      entries,
+    });
+  }
+  return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/**
+ * Writes an entry into .tmp/ram/<sessionId>/<entryPath>.
+ * Refuses secrets, enforces size cap, and never writes through symlinks, junctions, or hard links.
+ */
+export function writeRamEntry(
+  root,
+  sessionId,
+  entryPath,
+  content,
+  { overwrite = false, task, agent, ttlHours, now = new Date(), maxBytes = RAM_MAX_BYTES, settings = null, hooks = {} } = {},
+) {
+  const t = tFor(root);
+  assertRamEnabled(root, settings, t);
+  const id = checkSessionId(sessionId, t);
+  const parts = checkEntryParts(entryPath, t);
+  const text = String(content ?? '').replace(/\r\n/g, '\n');
+  if (!text.trim()) throw new RamError(t('ram.emptyContent'));
+  const why = memorySecret(text, t);
+  if (why) throw new RamError(t('ram.secretRejected', { why }));
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new RamError(t('ram.tooLarge', { max: maxBytes }));
+  }
+
+  guarded(() => writeFileSafe(root, [...RAM_PARTS, id, ...parts], text, { overwrite, maxBytes, hooks, t }));
+  writeMeta(root, id, { ...(task !== undefined ? { task } : {}), ...(agent !== undefined ? { agent } : {}), ...(ttlHours !== undefined ? { ttlHours } : {}) }, now, t);
+  const entry = parts.join('/');
+  return {
+    sessionId: id,
+    entry,
+    vpath: `/memory/ram/${id}/${entry}`,
+    relPath: `${RAM_REL_DIR}/${id}/${entry}`,
+    bytes: Buffer.byteLength(text, 'utf8'),
+    estimatedTokens: estimateTokens(text.length),
+  };
+}
+
+/** Safely appends to an existing (or optionally new) RAM entry without following links. */
+export function appendRamEntry(
+  root,
+  sessionId,
+  entryPath,
+  content,
+  { createIfMissing = false, task, agent, now = new Date(), maxBytes = RAM_MAX_BYTES, settings = null, hooks = {} } = {},
+) {
+  const t = tFor(root);
+  assertRamEnabled(root, settings, t);
+  const id = checkSessionId(sessionId, t);
+  const parts = checkEntryParts(entryPath, t);
+  const text = String(content ?? '').replace(/\r\n/g, '\n');
+  if (!text.trim()) throw new RamError(t('ram.emptyContent'));
+  const why = memorySecret(text, t);
+  if (why) throw new RamError(t('ram.secretRejected', { why }));
+
+  const fullParts = [...RAM_PARTS, id, ...parts];
+  const existing = guarded(() => safeStat(root, fullParts, { t }));
+  if (!existing) {
+    if (!createIfMissing) throw new RamError(t('ram.entryNotFound', { path: `${id}/${parts.join('/')}` }));
+    return writeRamEntry(root, id, entryPath, text, { overwrite: false, task, agent, now, maxBytes, settings, hooks });
+  }
+
+  guarded(() =>
+    appendFileSafe(
+      root,
+      fullParts,
+      (current) => {
+        const addition = `${current.endsWith('\n') ? '' : '\n'}${text.endsWith('\n') ? text : `${text}\n`}`;
+        if (Buffer.byteLength(current + addition, 'utf8') > maxBytes) {
+          throw new RamError(t('ram.tooLarge', { max: maxBytes }));
+        }
+        return addition;
+      },
+      { hooks, t },
+    ),
+  );
+  writeMeta(root, id, { ...(task !== undefined ? { task } : {}), ...(agent !== undefined ? { agent } : {}) }, now, t);
+  const entry = parts.join('/');
+  return {
+    sessionId: id,
+    entry,
+    vpath: `/memory/ram/${id}/${entry}`,
+    relPath: `${RAM_REL_DIR}/${id}/${entry}`,
+  };
+}
+
+/**
+ * Reads a RAM entry safely, optionally returning only a line range or query-matched excerpt
+ * so large intermediate artifacts never flood an LLM context window.
+ */
+export function readRamEntry(root, sessionId, entryPath, { startLine = null, endLine = null, maxChars = null, query = '', maxBytes = RAM_MAX_BYTES } = {}) {
+  const t = tFor(root);
+  const id = checkSessionId(sessionId, t);
+  const parts = checkEntryParts(entryPath, t);
+  let r;
+  try {
+    r = guarded(() => readFileSafe(root, [...RAM_PARTS, id, ...parts], { maxBytes, truncate: true, t }));
+  } catch (e) {
+    if (e.code === 'ENOENT') throw new RamError(t('ram.entryNotFound', { path: `${id}/${parts.join('/')}` }));
+    throw e;
+  }
+  const allLines = r.content.split('\n');
+  let out = r.content;
+  let excerpted = r.truncated;
+
+  if (Number.isInteger(startLine) || Number.isInteger(endLine)) {
+    const s = Math.max(1, Number.isInteger(startLine) ? startLine : 1);
+    const e = Math.min(allLines.length, Number.isInteger(endLine) ? endLine : allLines.length);
+    out = allLines.slice(s - 1, e).join('\n');
+    excerpted = s > 1 || e < allLines.length || r.truncated;
+  } else if (query) {
+    const q = [...new Set(stems(query))];
+    const matched = allLines.filter((l) => l.trim() && stems(l).some((s) => q.includes(s)));
+    const picked = matched.length ? matched.slice(0, 8) : allLines.slice(0, 8);
+    out = picked.join('\n');
+    excerpted = picked.length < allLines.length || r.truncated;
+  }
+
+  if (Number.isInteger(maxChars) && maxChars > 0 && out.length > maxChars) {
+    out = `${out.slice(0, maxChars)}\n…(truncated)`;
+    excerpted = true;
+  }
+
+  return {
+    sessionId: id,
+    entry: parts.join('/'),
+    vpath: `/memory/ram/${id}/${parts.join('/')}`,
+    relPath: `${RAM_REL_DIR}/${id}/${parts.join('/')}`,
+    size: r.size,
+    lines: allLines.length,
+    excerpted,
+    truncated: r.truncated,
+    content: out,
+    estimatedTokens: estimateTokens(out.length),
+    fullEstimatedTokens: estimateTokens(r.size),
+    mtimeMs: r.mtimeMs,
+  };
+}
+
+/**
+ * Cleans up expired RAM sessions, a targeted sessionId, or all sessions (when `all: true`).
+ * Every deletion verifies strict containment inside .tmp/ram/ via assertContained().
+ */
+export function cleanupRam(root, { retentionHours = null, now = new Date(), sessionId = null, all = false } = {}) {
+  const t = tFor(root);
+  const stat = guarded(() => safeStat(root, RAM_PARTS, { t }));
+  if (!stat || !stat.stat.isDirectory()) return { removed: [], kept: [], freedBytes: 0 };
+
+  const sessions = listRamSessions(root, { retentionHours, now });
+  const targetId = sessionId ? checkSessionId(sessionId, t) : null;
+  const removed = [];
+  const kept = [];
+  let freedBytes = 0;
+
+  for (const s of sessions) {
+    const shouldRemove = all ? true : targetId ? s.sessionId === targetId : s.expired;
+    if (!shouldRemove) {
+      kept.push(s.sessionId);
+      continue;
+    }
+    const targetRel = `${RAM_REL_DIR}/${s.sessionId}`;
+    const abs = guarded(() => assertContained(root, RAM_REL_DIR, targetRel, { t }));
+    fs.rmSync(abs, { recursive: true, force: true });
+    removed.push(s.sessionId);
+    freedBytes += s.bytes;
+  }
+  return { removed, kept, freedBytes };
+}
+
+/** Summary statistics of RAM usage for diagnostics and the Lab UI. */
+export function ramStats(root, { retentionHours = null, now = new Date() } = {}) {
+  const settings = readSettings(root);
+  const ttl = retentionHours ?? parseRetentionHours(settings['memory.ramRetention']);
+  const sessions = listRamSessions(root, { retentionHours: ttl, now });
+  const bytes = sessions.reduce((sum, s) => sum + s.bytes, 0);
+  const entries = sessions.reduce((sum, s) => sum + s.entryCount, 0);
+  const expired = sessions.filter((s) => s.expired).length;
+  return {
+    enabled: settings['memory.ramEnabled'] !== false,
+    retention: settings['memory.ramRetention'] ?? '24h',
+    retentionHours: ttl,
+    gitTracked: false,
+    sessionsCount: sessions.length,
+    expiredCount: expired,
+    entriesCount: entries,
+    bytes,
+    estimatedTokens: estimateTokens(bytes),
+    sessions,
+  };
+}
+
+/** Records numeric-only retrieval telemetry in .tmp/ram/_telemetry.json (Git-ignored, never stores queries or secrets). */
+export function recordRetrievalMetric(root, entry) {
+  const t = tFor(root);
+  try {
+    const prev = readRetrievalMetrics(root).history;
+    const item = {
+      at: new Date().toISOString(),
+      savingLevel: String(entry.savingLevel ?? 'off'),
+      filesDiscovered: Number(entry.filesDiscovered) || 0,
+      filesRead: Number(entry.filesRead) || 0,
+      estimatedContextTokens: Number(entry.estimatedContextTokens) || 0,
+      estimatedBaselineTokens: Number(entry.estimatedBaselineTokens) || 0,
+      estimatedTokensAvoided: Number(entry.estimatedTokensAvoided) || 0,
+      latencyMs: Math.round((Number(entry.latencyMs) || 0) * 100) / 100,
+      ssdMatched: Number(entry.ssdMatched) || 0,
+      ramMatched: Number(entry.ramMatched) || 0,
+    };
+    const next = [...prev, item].slice(-TELEMETRY_LIMIT);
+    writeFileSafe(root, [...RAM_PARTS, RAM_TELEMETRY_FILE], JSON.stringify({ version: 1, history: next }, null, 2) + '\n', {
+      overwrite: true,
+      maxBytes: 64 * 1024,
+      t,
+    });
+  } catch {
+    /* telemetry is best-effort and never blocks retrieval */
+  }
+}
+
+/** Reads local numeric retrieval telemetry history and aggregates averages. */
+export function readRetrievalMetrics(root) {
+  const t = tFor(root);
+  let history = [];
+  try {
+    const r = readFileSafe(root, [...RAM_PARTS, RAM_TELEMETRY_FILE], { maxBytes: 64 * 1024, t });
+    const parsed = JSON.parse(r.content);
+    if (Array.isArray(parsed?.history)) history = parsed.history.slice(-TELEMETRY_LIMIT);
+  } catch {
+    history = [];
+  }
+  const n = history.length;
+  const avg = (fn) => (n ? Math.round((history.reduce((s, x) => s + fn(x), 0) / n) * 100) / 100 : 0);
+  const totalDiscovered = history.reduce((s, x) => s + (x.filesDiscovered || 0), 0);
+  const totalRead = history.reduce((s, x) => s + (x.filesRead || 0), 0);
+  return {
+    runs: n,
+    avgLatencyMs: avg((x) => x.latencyMs || 0),
+    avgFilesDiscovered: avg((x) => x.filesDiscovered || 0),
+    avgFilesRead: avg((x) => x.filesRead || 0),
+    readRatio: totalDiscovered ? Math.round((totalRead / totalDiscovered) * 1000) / 10 : 0,
+    totalEstimatedTokensAvoided: history.reduce((s, x) => s + (x.estimatedTokensAvoided || 0), 0),
+    memoryHitsTotal: history.reduce((s, x) => s + (x.ssdMatched || 0) + (x.ramMatched || 0), 0),
+    history: history.slice(-15),
+  };
+}
+
+function rejectSecretsInFields(fields, t) {
+  const joined = fields.filter(Boolean).join('\n');
+  if (!joined) return;
+  const why = memorySecret(joined, t);
+  if (why) throw new RamError(t('ram.secretRejected', { why }));
+}
+
+/**
+ * Updates live agent activity status and current step inside an isolated RAM session (_meta.json).
+ * Enables real-time monitoring in the AI-Hub Lab without running an LLM inference gateway.
+ */
+export function updateRamStatus(
+  root,
+  sessionId,
+  { agent, project, task, status = 'running', currentStep, progress, model, now = new Date(), settings = null } = {},
+) {
+  const t = tFor(root);
+  assertRamEnabled(root, settings, t);
+  const id = checkSessionId(sessionId, t);
+  if (status !== undefined && !AGENT_STATUSES.includes(status)) {
+    throw new RamError(t('ram.badStatus', { status: String(status), valid: AGENT_STATUSES.join(', ') }));
+  }
+  rejectSecretsInFields([task, currentStep, agent, project, model], t);
+  guarded(() => safeDir(root, [...RAM_PARTS, id], { create: true, t }));
+  const stepText = currentStep !== undefined ? String(currentStep).replace(/\s+/g, ' ').trim().slice(0, 240) : undefined;
+  const meta = writeMeta(
+    root,
+    id,
+    {
+      ...(agent !== undefined ? { agent } : {}),
+      ...(project !== undefined ? { project } : {}),
+      ...(task !== undefined ? { task } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(stepText !== undefined ? { currentStep: stepText } : {}),
+      ...(progress !== undefined ? { progress } : {}),
+      ...(model !== undefined ? { model } : {}),
+      appendEvent: {
+        kind: stepText ? 'step' : 'status',
+        status: status ?? 'running',
+        agent: agent ?? readMeta(root, id, t).agent ?? '',
+        text: stepText || `status -> ${status ?? 'running'}`,
+      },
+    },
+    now,
+    t,
+  );
+  return { sessionId: id, vpath: `/memory/ram/${id}`, meta };
+}
+
+/**
+ * Records an open question from an agent inside its RAM session and marks the session `waiting_question`.
+ * Also appends the question to `.tmp/ram/<sessionId>/qa.md` so it is inspectable via Unix VFS (`cat`).
+ */
+export function askRamQuestion(
+  root,
+  sessionId,
+  { agent, project, task, text, options = [], now = new Date(), settings = null } = {},
+) {
+  const t = tFor(root);
+  assertRamEnabled(root, settings, t);
+  const id = checkSessionId(sessionId, t);
+  const qText = String(text ?? '').replace(/\r\n/g, '\n').trim();
+  if (!qText) throw new RamError(t('ram.emptyQuestion'));
+  if (qText.length > 1000) throw new RamError(t('ram.questionTooLong'));
+  const cleanOpts = (Array.isArray(options) ? options : String(options ?? '').split(','))
+    .map((o) => String(o).trim())
+    .filter(Boolean)
+    .slice(0, 6)
+    .map((o) => o.slice(0, 80));
+  rejectSecretsInFields([qText, task, agent, project, ...cleanOpts], t);
+
+  guarded(() => safeDir(root, [...RAM_PARTS, id], { create: true, t }));
+  const prev = readMeta(root, id, t);
+  const prevQuestions = Array.isArray(prev.questions) ? prev.questions : [];
+  const qId = `q-${now.getTime().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+  const who = String(agent ?? prev.agent ?? '').slice(0, 80);
+  const question = {
+    id: qId,
+    at: now.toISOString(),
+    agent: who,
+    text: qText,
+    options: cleanOpts,
+    status: 'open',
+    answer: null,
+    answeredAt: null,
+  };
+  const meta = writeMeta(
+    root,
+    id,
+    {
+      ...(agent !== undefined ? { agent } : {}),
+      ...(project !== undefined ? { project } : {}),
+      ...(task !== undefined ? { task } : {}),
+      status: 'waiting_question',
+      currentStep: `Waiting for answer: ${qText.slice(0, 180)}`,
+      questions: [...prevQuestions, question],
+      appendEvent: { kind: 'question', agent: who, text: qText.slice(0, 200), questionId: qId },
+    },
+    now,
+    t,
+  );
+
+  // Mirror into qa.md so agents can inspect Q&A with standard VFS `cat`
+  const qaBlock = `## Question ${qId} (${now.toISOString()})${who ? ` · ${who}` : ''}\n${qText}${cleanOpts.length ? `\nOptions: ${cleanOpts.join(' | ')}` : ''}\n`;
+  appendRamEntry(root, id, 'qa.md', qaBlock, { createIfMissing: true, now, settings });
+  return { sessionId: id, question, vpath: `/memory/ram/${id}/qa.md`, meta };
+}
+
+/**
+ * Records the user's answer to an open agent question in RAM, appends it to `qa.md`,
+ * and transitions the session back to `running` when no open questions remain.
+ */
+export function answerRamQuestion(root, sessionId, questionId, answerText, { now = new Date(), settings = null } = {}) {
+  const t = tFor(root);
+  assertRamEnabled(root, settings, t);
+  const id = checkSessionId(sessionId, t);
+  const qid = String(questionId ?? '').trim();
+  const ans = String(answerText ?? '').replace(/\r\n/g, '\n').trim();
+  if (!ans) throw new RamError(t('ram.emptyAnswer'));
+  if (ans.length > 2000) throw new RamError(t('ram.answerTooLong'));
+  rejectSecretsInFields([ans], t);
+
+  const prev = readMeta(root, id, t);
+  const questions = Array.isArray(prev.questions) ? [...prev.questions] : [];
+  const idx = questions.findIndex((q) => q.id === qid);
+  if (idx === -1) throw new RamError(t('ram.questionNotFound', { id: qid || '(empty)' }));
+
+  const updatedQ = { ...questions[idx], status: 'answered', answer: ans, answeredAt: now.toISOString() };
+  questions[idx] = updatedQ;
+  const remainingOpen = questions.filter((q) => q.status === 'open').length;
+  const nextStatus = prev.status === 'waiting_question' && remainingOpen === 0 ? 'running' : prev.status;
+
+  const meta = writeMeta(
+    root,
+    id,
+    {
+      status: nextStatus,
+      currentStep: remainingOpen === 0 ? `Answered (${qid})` : prev.currentStep,
+      questions,
+      appendEvent: { kind: 'answer', agent: 'user', text: ans.slice(0, 200), questionId: qid },
+    },
+    now,
+    t,
+  );
+
+  appendRamEntry(root, id, 'qa.md', `**Answer (${qid}, ${now.toISOString()}):** ${ans}\n`, { createIfMissing: true, now, settings });
+  return { sessionId: id, question: updatedQ, remainingOpen, vpath: `/memory/ram/${id}/qa.md`, meta };
+}
+
+/** Lists questions across all active RAM sessions (or a single sessionId). */
+export function listRamQuestions(root, { sessionId = null, includeAnswered = false, now = new Date() } = {}) {
+  const sessions = listRamSessions(root, { now });
+  const out = [];
+  for (const s of sessions) {
+    if (sessionId && s.sessionId !== sessionId) continue;
+    for (const q of s.questions ?? []) {
+      if (!includeAnswered && q.status !== 'open') continue;
+      out.push({
+        sessionId: s.sessionId,
+        project: s.project,
+        task: s.task,
+        expired: s.expired,
+        ...q,
+      });
+    }
+  }
+  return out.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+}

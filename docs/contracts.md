@@ -87,6 +87,45 @@ Every handover between agents or phases contains:
 
 Prefer artifact paths over dumping file contents or histories: saves tokens and minimizes errors.
 
+## Logical Filesystem (Unix VFS), Memory Layers & Model Policy (Implemented)
+
+### Virtual Namespaces (`scripts/lib/vfs.mjs`, `npm run fs`)
+
+All operations (`ls`, `cat`, `grep`, `find`, `write`, `append`, `tree`) operate on normalized POSIX virtual paths rooted at `/`, mapped directly onto existing hub files without duplication:
+
+| Virtual Path | Backing Store | Layer | Default Agent Access |
+|---|---|---|---|
+| `/memory/rom/policies/*` | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `SECURITY.md`, `docs/{architecture,contracts,security,naming}.md` | `ROM` (`locked`) | `ro` |
+| `/memory/rom/config/*` | `providers.json`, `dependencies.json`, `hub.config.json`, `registry.json`, `manifest.lock.json`, `settings.json`, `teams.json` | `ROM` (`config`) | `ro` |
+| `/memory/rom/{workflows,templates}` | `workflows/`, `templates/` | `ROM` (`locked`) | `ro` |
+| `/memory/ram/<session>/<file>` | `.tmp/ram/<session>/<file>` (Git-ignored) | `RAM` | `rw` (when `memory.ramEnabled`) |
+| `/memory/ssd/<folder>/<note>.md` | `memory/{decisions,lessons,metrics}/*.md` | `SSD` | `rw` / `append-only` / `ro` (per `memory.mode` & `memory.ssdWritePolicy`) |
+| `/context/system` | Alias to `/memory/rom` | `ROM` | `ro` |
+| `/context/{skills,agents,workflows}` | `skills/`, `agents/`, `workflows/` (`external/` classified as `ROM` managed-external) | `SSD` / `ROM` | `ro` |
+| `/context/memory` | Alias to `/memory` | `ROM`/`RAM`/`SSD` | per layer |
+| `/context/projects/<project>` | Virtual grouping of SSD notes by `project` | `SSD` | `ro` |
+| `/context/tools` | `providers.json`, `dependencies.json`, virtual `runtime-summary.json` | `ROM` | `ro` |
+
+### Model Assignment Configuration (`settings.json` → `models`)
+
+Stored additively inside `settings.json` (backwards-compatible: missing `models` defaults to `mode: "multi"` with no overrides):
+
+- `models.mode`: `"single"` | `"multi"` | `"hybrid"`
+- `models.activeProfile`: `"default"` or a project profile id in `models.projects`
+- `models.default`: optional global default (`model`, `effort`, `model-tier`, `effort-tier`, `tools.<provider>.{model,effort}`)
+- `models.agents.<name>`: optional per-agent override (same fields, or `{ "inherit": true }`)
+- `models.projects.<projectId>`: optional per-project profile (`{ label?, mode, default, agents }`) enabling distinct model policies per project (Project A, Project B, …) with instant switching and auto-sync (`providers.autoSync`)
+
+Resolution happens through `providers.json` adapters during `npm run sync` (or automatic sync when `providers.autoSync` is enabled) via `scripts/lib/model-config.mjs` + `scripts/lib/providers.mjs` without editing agent `.md` definitions.
+
+### Live Agent Monitor & Questions (RAM `_meta.json` & `qa.md`)
+
+RAM session metadata (`.tmp/ram/<sessionId>/_meta.json`, Git-ignored) optionally records `{ project, agent, status: "idle"|"running"|"waiting_question"|"blocked"|"done", currentStep, progress, model, events[], questions[] }`. Open questions and user answers are mirrored to `/memory/ram/<sessionId>/qa.md` and streamed to the Lab **Agent Monitor** via SSE (`scripts/lib/monitor.mjs`). All fields are secret-scanned before writing.
+
+### Context Engine Metrics (`scripts/lib/context.mjs`, `npm run context`)
+
+Every context plan returns `{ stages, selected, deferred, skippedAlreadyLoaded, metrics }`, where token counts are documented heuristic estimates (`~3.5 chars/token, ±30%` via `scripts/lib/usage.mjs`).
+
 ## Planned (Not Yet Read by Code)
 
 | Element | Purpose | Phase |

@@ -95,10 +95,10 @@ const toolList = (v) => (Array.isArray(v) ? v : String(v ?? '').split(',')).map(
 const q = (v) => JSON.stringify(String(v)); // a JSON string is a valid YAML and TOML basic string
 
 /** File name and content of a hub agent for one tool. `text` is the original agent file (used as is by Claude when nothing changes). */
-export function convertAgent(p, { name, data, body, text }) {
+export function convertAgent(p, { name, data, body, text }, { resolved = null } = {}) {
   const tools = toolList(data.tools);
-  const model = agentModel(p, data);
-  const effort = agentEffort(p, data);
+  const model = resolved ? (resolved.model ?? null) : agentModel(p, data);
+  const effort = resolved ? (resolved.effort ?? null) : agentEffort(p, data);
   const desc = String(data.description ?? '').replace(/\s+/g, ' ').trim();
   const prompt = String(body ?? '').trim() + '\n';
   if (p.agentFormat === 'codex-toml') {
@@ -127,12 +127,17 @@ export function convertAgent(p, { name, data, body, text }) {
     if (perm.length) fm.push('permission:', ...perm);
     return { file: `${name}.md`, content: `---\n${fm.join('\n')}\n---\n\n${prompt}`, generated: true };
   }
-  // Claude Code: the hub file as is, unless a portable tier must become a native model/effort value
-  const needModel = !okId(data.model) && model;
-  const needEffort = !okId(data.effort) && effort;
-  if (!needModel && !needEffort) return { file: `${name}.md`, content: null, generated: false };
+  // Claude Code: the hub file as is, unless a portable tier or active model policy changes model/effort
+  const rawModel = okId(data.model) ? data.model : null;
+  const rawEffort = okId(data.effort) ? data.effort : null;
+  const modelChanged = resolved?.overridden ? model !== rawModel : (!rawModel && Boolean(model));
+  const effortChanged = resolved?.overridden ? effort !== rawEffort : (!rawEffort && Boolean(effort));
+  if (!modelChanged && !effortChanged) return { file: `${name}.md`, content: null, generated: false };
   const t = String(text).replace(/\r\n?/g, '\n');
-  const extra = [needModel && `model: ${model}`, needEffort && `effort: ${effort}`].filter(Boolean).join('\n');
-  const content = t.replace(/^---\n([\s\S]*?)\n---/, (m, fm) => `---\n${fm.replace(/^(model|effort):.*\n?/gm, '').replace(/\n*$/, '')}\n${extra}\n---`);
+  const extra = [model && `model: ${model}`, effort && `effort: ${effort}`].filter(Boolean).join('\n');
+  const content = t.replace(/^---\n([\s\S]*?)\n---/, (m, fm) => {
+    const stripped = fm.replace(/^(model|effort):.*\n?/gm, '').replace(/\n*$/, '');
+    return extra ? `---\n${stripped}\n${extra}\n---` : `---\n${stripped}\n---`;
+  });
   return { file: `${name}.md`, content, generated: true };
 }
