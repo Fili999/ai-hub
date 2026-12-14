@@ -23,6 +23,7 @@ import { tFor } from './i18n.mjs';
 export const ROM_BASELINE_PARTS = Object.freeze(['.cache', 'rom-baseline.json']);
 export const ROM_BASELINE_VERSION = 2;
 export const ROM_MAX_HASH_BYTES = 1024 * 1024;
+export const ROM_MAX_DIR_DEPTH = 6;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const isOsReadOnly = (st) => (st.mode & 0o222) === 0;
@@ -93,7 +94,10 @@ function collectRomLockedCandidates(root, t) {
   }
 
   const walkDir = (dirRel, absDir, depth = 0) => {
-    if (depth > 6) return;
+    if (depth > ROM_MAX_DIR_DEPTH) {
+      addUnverifiable(dirRel, 'max-depth', t('rom.unverifiableMaxDepth', { dir: dirRel, depth: ROM_MAX_DIR_DEPTH }));
+      return;
+    }
     let ents;
     try {
       ents = fs.readdirSync(absDir, { withFileTypes: true });
@@ -122,6 +126,8 @@ function collectRomLockedCandidates(root, t) {
         walkDir(childRel, childAbs, depth + 1);
       } else if (st.isFile()) {
         safeSet.add(childRel);
+      } else {
+        addUnverifiable(childRel, 'special-file', t('rom.unverifiableSpecialFile', { file: childRel }));
       }
     }
   };
