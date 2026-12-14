@@ -729,10 +729,11 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       if (all && b.confirm !== true) throw new HubError(tr('server.confirmNeeded'), 400);
       return exclusive(() => {
         try {
-          const result = cleanupRam(root, { sessionId, all });
-          tick();
+          const result = cleanupRam(root, { sessionId, all, confirm: b.confirm === true, actor: 'user' });
+          tick({ skipAutoSync: true });
           return { ok: true, ...result };
         } catch (e) {
+          if (e instanceof PermissionError) throw new HubError(e.message, 403);
           if (e instanceof RamError) throw new HubError(e.message, 400);
           throw e;
         }

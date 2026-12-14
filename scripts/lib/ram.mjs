@@ -85,29 +85,46 @@ function normalizeAllowedAgents(list) {
 }
 
 /**
- * Checks whether `{ actor, agent }` may read/write a RAM session according to its visibility (`shared` | `private`),
- * `ownerAgent`, and `allowedAgents`. Users always have full visibility; anonymous or foreign agents cannot access private sessions.
+ * Checks whether `{ actor, agent }` may access a RAM session according to its visibility (`shared` | `private`),
+ * `ownerAgent`, and `allowedAgents`.
+ * Cooperative logical isolation: users always have full access; foreign or unidentified agents cannot access private sessions.
+ * When `requireOwner` is true (e.g. session deletion or ACL changes), only `user` or `ownerAgent` is permitted.
  */
-export function canAccessRamSession(meta, { actor = 'agent', agent = null } = {}) {
+export function canAccessRamSession(meta, { actor = 'agent', agent = null, requireOwner = false } = {}) {
   if (actor === 'user') return true;
-  const vis = RAM_VISIBILITIES.includes(meta?.visibility) ? meta.visibility : 'shared';
-  if (vis !== 'private') return true;
   const caller = normAgentName(agent);
-  if (!caller) return false;
   const owner = normAgentName(meta?.ownerAgent || meta?.agent);
+  const vis = RAM_VISIBILITIES.includes(meta?.visibility) ? meta.visibility : 'shared';
+
+  if (requireOwner) {
+    if (owner) return Boolean(caller && caller === owner);
+    return vis !== 'private';
+  }
+  if (vis !== 'private') return true;
+  if (!caller) return false;
   if (owner && caller === owner) return true;
   const allowed = normalizeAllowedAgents(meta?.allowedAgents);
   return allowed.includes(caller);
 }
 
 /** Reads session metadata and throws PermissionError (RAM_PRIVATE) if `{ actor, agent }` cannot access it. */
-export function assertRamSessionAccess(root, sessionId, { actor = 'agent', agent = null, t = tFor(root) } = {}) {
-  if (actor === 'user') return readMeta(root, sessionId, t);
+export function assertRamSessionAccess(root, sessionId, { actor = 'agent', agent = null, requireOwner = false, t = tFor(root) } = {}) {
   const meta = readMeta(root, sessionId, t);
-  if (!canAccessRamSession(meta, { actor, agent })) {
-    throw new PermissionError(t('permissions.ramPrivate', { session: sessionId }), 'RAM_PRIVATE');
+  if (actor === 'user') return meta;
+  if (!canAccessRamSession(meta, { actor, agent, requireOwner })) {
+    throw new PermissionError(t(requireOwner ? 'permissions.ramOwnerOnly' : 'permissions.ramPrivate', { session: sessionId }), 'RAM_PRIVATE');
   }
   return meta;
+}
+
+/** Ensures only `user` or the session owner can mutate `visibility`, `ownerAgent`, or `allowedAgents` on an existing session. */
+function assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent, sessionId, t }) {
+  if (actor === 'user') return;
+  const wantsPolicyChange = visibility !== undefined || ownerAgent !== undefined || allowedAgents !== undefined;
+  if (!wantsPolicyChange) return;
+  if (!canAccessRamSession(prev, { actor, agent, requireOwner: true })) {
+    throw new PermissionError(t('permissions.ramOwnerOnly', { session: sessionId }), 'RAM_PRIVATE');
+  }
 }
 
 function readMeta(root, sessionId, t) {
@@ -206,13 +223,19 @@ function listSessionEntries(dir, prefix = '', depth = 0, out = []) {
 export function createRamSession(
   root,
   sessionId,
-  { task = '', agent = '', ownerAgent, visibility, allowedAgents, ttlHours = null, now = new Date(), settings = null } = {},
+  { task = '', agent = '', ownerAgent, visibility, allowedAgents, actor = 'user', callerAgent = undefined, ttlHours = null, now = new Date(), settings = null } = {},
 ) {
   const t = tFor(root);
   const s = assertRamEnabled(root, settings, t);
   const id = checkSessionId(sessionId, t);
+  const effectiveCaller = callerAgent !== undefined ? callerAgent : agent;
   if (visibility !== undefined && !RAM_VISIBILITIES.includes(visibility)) {
     throw new RamError(t('ram.badVisibility', { visibility: String(visibility), valid: RAM_VISIBILITIES.join(', ') }));
+  }
+  const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
+  if (existingSession) {
+    const prev = assertRamSessionAccess(root, id, { actor, agent: effectiveCaller, t });
+    assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent: effectiveCaller, sessionId: id, t });
   }
   guarded(() => safeDir(root, [...RAM_PARTS, id], { create: true, t }));
   const meta = writeMeta(
@@ -337,7 +360,8 @@ export function writeRamEntry(
   }
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    assertRamSessionAccess(root, id, { actor, agent, t });
+    const prev = assertRamSessionAccess(root, id, { actor, agent, t });
+    assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent, sessionId: id, t });
   }
   const text = String(content ?? '').replace(/\r\n/g, '\n');
   if (!text.trim()) throw new RamError(t('ram.emptyContent'));
@@ -402,7 +426,8 @@ export function appendRamEntry(
   const parts = checkEntryParts(entryPath, t);
   const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
   if (existingSession) {
-    assertRamSessionAccess(root, id, { actor, agent, t });
+    const prev = assertRamSessionAccess(root, id, { actor, agent, t });
+    assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent, sessionId: id, t });
   }
   const text = String(content ?? '').replace(/\r\n/g, '\n');
   if (!text.trim()) throw new RamError(t('ram.emptyContent'));
@@ -512,24 +537,40 @@ export function readRamEntry(
 }
 
 /**
- * Cleans up expired RAM sessions, a targeted sessionId, or all sessions (when `all: true`).
- * Every deletion verifies strict containment inside .tmp/ram/ via assertContained().
+ * Cleans up expired RAM sessions, a targeted sessionId, or all sessions (when `all: true` and `confirm: true`).
+ * Enforces ownership/access control so an agent cannot delete another agent's sessions, and verifies strict containment via assertContained().
  */
-export function cleanupRam(root, { retentionHours = null, now = new Date(), sessionId = null, all = false } = {}) {
+export function cleanupRam(
+  root,
+  { retentionHours = null, now = new Date(), sessionId = null, all = false, confirm = false, actor = 'user', agent = null } = {},
+) {
   const t = tFor(root);
+  if (all) {
+    if (actor !== 'user') throw new PermissionError(t('permissions.ramCleanupAllUserOnly'), 'RAM_PRIVATE');
+    if (confirm !== true) throw new RamError(t('ram.cleanupAllConfirmNeeded'));
+  }
+
   const stat = guarded(() => safeStat(root, RAM_PARTS, { t }));
   if (!stat || !stat.stat.isDirectory()) return { removed: [], kept: [], freedBytes: 0 };
 
-  const sessions = listRamSessions(root, { retentionHours, now });
   const targetId = sessionId ? checkSessionId(sessionId, t) : null;
+  if (targetId && actor !== 'user') {
+    const targetStat = guarded(() => safeStat(root, [...RAM_PARTS, targetId], { t }));
+    if (targetStat) {
+      assertRamSessionAccess(root, targetId, { actor, agent, requireOwner: true, t });
+    }
+  }
+
+  const sessions = listRamSessions(root, { retentionHours, now, actor: 'user' });
   const removed = [];
   const kept = [];
   let freedBytes = 0;
 
   for (const s of sessions) {
-    const shouldRemove = all ? true : targetId ? s.sessionId === targetId : s.expired;
+    const allowedToDelete = actor === 'user' || canAccessRamSession(s, { actor, agent, requireOwner: true });
+    const shouldRemove = allowedToDelete && (all ? true : targetId ? s.sessionId === targetId : s.expired);
     if (!shouldRemove) {
-      kept.push(s.sessionId);
+      if (actor === 'user' || canAccessRamSession(s, { actor, agent })) kept.push(s.sessionId);
       continue;
     }
     const targetRel = `${RAM_REL_DIR}/${s.sessionId}`;
@@ -630,21 +671,42 @@ function rejectSecretsInFields(fields, t) {
 
 /**
  * Updates live agent activity status and current step inside an isolated RAM session (_meta.json).
- * Enables real-time monitoring in the AI-Hub Lab without running an LLM inference gateway.
+ * Enforces session access control before modifying an existing session.
  */
 export function updateRamStatus(
   root,
   sessionId,
-  { agent, ownerAgent, visibility, allowedAgents, project, task, status = 'running', currentStep, progress, model, now = new Date(), settings = null } = {},
+  {
+    agent,
+    ownerAgent,
+    visibility,
+    allowedAgents,
+    project,
+    task,
+    status = 'running',
+    currentStep,
+    progress,
+    model,
+    actor = 'user',
+    callerAgent = undefined,
+    now = new Date(),
+    settings = null,
+  } = {},
 ) {
   const t = tFor(root);
   const s = assertRamEnabled(root, settings, t);
   const id = checkSessionId(sessionId, t);
+  const effectiveCaller = callerAgent !== undefined ? callerAgent : agent;
   if (status !== undefined && !AGENT_STATUSES.includes(status)) {
     throw new RamError(t('ram.badStatus', { status: String(status), valid: AGENT_STATUSES.join(', ') }));
   }
   if (visibility !== undefined && !RAM_VISIBILITIES.includes(visibility)) {
     throw new RamError(t('ram.badVisibility', { visibility: String(visibility), valid: RAM_VISIBILITIES.join(', ') }));
+  }
+  const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
+  if (existingSession) {
+    const prev = assertRamSessionAccess(root, id, { actor, agent: effectiveCaller, t });
+    assertPolicyChangeAllowed(prev, { visibility, ownerAgent, allowedAgents, actor, agent: effectiveCaller, sessionId: id, t });
   }
   rejectSecretsInFields([task, currentStep, agent, project, model], t);
   guarded(() => safeDir(root, [...RAM_PARTS, id], { create: true, t }));
@@ -679,18 +741,37 @@ export function updateRamStatus(
 
 /**
  * Records an open question from an agent inside its RAM session and marks the session `waiting_question`.
- * Also appends the question to `.tmp/ram/<sessionId>/qa.md` so it is inspectable via Unix VFS (`cat`).
+ * Enforces session access control before reading or writing, and mirrors to `.tmp/ram/<sessionId>/qa.md`.
  */
 export function askRamQuestion(
   root,
   sessionId,
-  { agent, ownerAgent, visibility, allowedAgents, project, task, text, options = [], now = new Date(), settings = null } = {},
+  {
+    agent,
+    ownerAgent,
+    visibility,
+    allowedAgents,
+    project,
+    task,
+    text,
+    options = [],
+    actor = 'user',
+    callerAgent = undefined,
+    now = new Date(),
+    settings = null,
+  } = {},
 ) {
   const t = tFor(root);
   const s = assertRamEnabled(root, settings, t);
   const id = checkSessionId(sessionId, t);
+  const effectiveCaller = callerAgent !== undefined ? callerAgent : agent;
   if (visibility !== undefined && !RAM_VISIBILITIES.includes(visibility)) {
     throw new RamError(t('ram.badVisibility', { visibility: String(visibility), valid: RAM_VISIBILITIES.join(', ') }));
+  }
+  const existingSession = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
+  if (existingSession) {
+    const prevCheck = assertRamSessionAccess(root, id, { actor, agent: effectiveCaller, t });
+    assertPolicyChangeAllowed(prevCheck, { visibility, ownerAgent, allowedAgents, actor, agent: effectiveCaller, sessionId: id, t });
   }
   const qText = String(text ?? '').replace(/\r\n/g, '\n').trim();
   if (!qText) throw new RamError(t('ram.emptyQuestion'));
@@ -739,25 +820,32 @@ export function askRamQuestion(
 
   // Mirror into qa.md so agents can inspect Q&A with standard VFS `cat`
   const qaBlock = `## Question ${qId} (${now.toISOString()})${who ? ` · ${who}` : ''}\n${qText}${cleanOpts.length ? `\nOptions: ${cleanOpts.join(' | ')}` : ''}\n`;
-  appendRamEntry(root, id, 'qa.md', qaBlock, { createIfMissing: true, actor: 'user', now, settings: s });
+  appendRamEntry(root, id, 'qa.md', qaBlock, { createIfMissing: true, actor, agent: effectiveCaller, now, settings: s });
   return { sessionId: id, question, vpath: `/memory/ram/${id}/qa.md`, meta };
 }
 
 /**
- * Records the user's answer to an open agent question in RAM, appends it to `qa.md`,
+ * Records an answer to an open agent question in RAM, appends it to `qa.md`,
  * and transitions the session back to `running` when no open questions remain.
+ * Enforces session access control so unauthorized agents cannot answer another agent's private session.
  */
-export function answerRamQuestion(root, sessionId, questionId, answerText, { now = new Date(), settings = null } = {}) {
+export function answerRamQuestion(
+  root,
+  sessionId,
+  questionId,
+  answerText,
+  { actor = 'user', agent = null, now = new Date(), settings = null } = {},
+) {
   const t = tFor(root);
-  assertRamEnabled(root, settings, t);
+  const s = assertRamEnabled(root, settings, t);
   const id = checkSessionId(sessionId, t);
+  const prev = assertRamSessionAccess(root, id, { actor, agent, t });
   const qid = String(questionId ?? '').trim();
   const ans = String(answerText ?? '').replace(/\r\n/g, '\n').trim();
   if (!ans) throw new RamError(t('ram.emptyAnswer'));
   if (ans.length > 2000) throw new RamError(t('ram.answerTooLong'));
   rejectSecretsInFields([ans], t);
 
-  const prev = readMeta(root, id, t);
   const questions = Array.isArray(prev.questions) ? [...prev.questions] : [];
   const idx = questions.findIndex((q) => q.id === qid);
   if (idx === -1) throw new RamError(t('ram.questionNotFound', { id: qid || '(empty)' }));
@@ -774,19 +862,26 @@ export function answerRamQuestion(root, sessionId, questionId, answerText, { now
       status: nextStatus,
       currentStep: remainingOpen === 0 ? `Answered (${qid})` : prev.currentStep,
       questions,
-      appendEvent: { kind: 'answer', agent: 'user', text: ans.slice(0, 200), questionId: qid },
+      appendEvent: { kind: 'answer', agent: actor === 'user' ? 'user' : normAgentName(agent) || 'agent', text: ans.slice(0, 200), questionId: qid },
     },
     now,
     t,
+    s,
   );
 
-  appendRamEntry(root, id, 'qa.md', `**Answer (${qid}, ${now.toISOString()}):** ${ans}\n`, { createIfMissing: true, now, settings });
+  appendRamEntry(root, id, 'qa.md', `**Answer (${qid}, ${now.toISOString()}):** ${ans}\n`, { createIfMissing: true, actor, agent, now, settings: s });
   return { sessionId: id, question: updatedQ, remainingOpen, vpath: `/memory/ram/${id}/qa.md`, meta };
 }
 
-/** Lists questions across all active RAM sessions (or a single sessionId). */
-export function listRamQuestions(root, { sessionId = null, includeAnswered = false, now = new Date() } = {}) {
-  const sessions = listRamSessions(root, { now });
+/** Lists questions across active RAM sessions visible to `{ actor, agent }` (filtering out unauthorized private sessions). */
+export function listRamQuestions(root, { sessionId = null, includeAnswered = false, actor = 'user', agent = null, now = new Date() } = {}) {
+  const t = tFor(root);
+  if (sessionId && actor !== 'user') {
+    const id = checkSessionId(sessionId, t);
+    const stat = guarded(() => safeStat(root, [...RAM_PARTS, id], { t }));
+    if (stat) assertRamSessionAccess(root, id, { actor, agent, t });
+  }
+  const sessions = listRamSessions(root, { now, actor, agent });
   const out = [];
   for (const s of sessions) {
     if (sessionId && s.sessionId !== sessionId) continue;
@@ -796,6 +891,7 @@ export function listRamQuestions(root, { sessionId = null, includeAnswered = fal
         sessionId: s.sessionId,
         project: s.project,
         task: s.task,
+        visibility: s.visibility,
         expired: s.expired,
         ...q,
       });

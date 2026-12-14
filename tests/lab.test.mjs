@@ -375,48 +375,125 @@ test('Lab Agent Monitor, Questions/Answers, Project Profiles API, CLI ram status
     assert.equal(recent[0].name, 'producer');
     assert.equal(JSON.stringify(recent).includes('SECRET CONVERSATION TEXT'), false, 'never exposes conversation text');
 
-    // 5. Multi-tool passive detection (Claude + Codex + OpenCode + Antigravity) & transparent coverage matrix
+    // 5. Realistic multi-tool passive log fixtures (Claude Code, Codex CLI, OpenCode, Antigravity) + corrupt/truncated resilience
+    // Also create a known skill so both subagent AND skill tool calls are verified
+    write(root, 'skills/own/video-cut/SKILL.md', '---\nname: video-cut\ndescription: Cuts clips.\n---\nCut.\n');
+
+    // 5a. Claude Code JSONL: Agent tool_use, Skill tool_use, /command-name, plus truncated trailing line
+    const claudeRealDir = mktmp();
+    write(
+      claudeRealDir,
+      'project-a/session-real.jsonl',
+      [
+        JSON.stringify({
+          type: 'assistant',
+          uuid: 'u-cc-1',
+          timestamp: '2026-12-14T10:01:00.000Z',
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'tool_use', id: 'toolu_1', name: 'Agent', input: { subagent_type: 'producer', prompt: 'PRIVATE_CLAUDE_PROMPT_1' } },
+              { type: 'tool_use', id: 'toolu_2', name: 'Skill', input: { skill: 'video-cut', args: 'PRIVATE_CLAUDE_ARGS' } },
+            ],
+          },
+        }),
+        '{"type":"assistant","uuid":"truncated-incomplete-line',
+      ].join('\n') + '\n',
+    );
+
+    // 5b. Codex CLI rollout JSONL: session_meta, response_item with stringified JSON arguments, collab_agent_spawn_begin, corrupt line
     const codexDir = mktmp();
     write(
       codexDir,
-      '2026/12/14/rollout-1.jsonl',
-      JSON.stringify({
-        timestamp: '2026-12-14T11:00:00Z',
-        type: 'tool_call',
-        agent: 'producer',
-        prompt: 'DO NOT LEAK CODEX PROMPT',
-      }) + '\n',
+      '2026/12/14/rollout-2026-12-14T11-00-00-abc.jsonl',
+      [
+        JSON.stringify({
+          timestamp: '2026-12-14T11:00:00.000Z',
+          type: 'session_meta',
+          payload: { id: 'sess-codex-1', instructions: 'PRIVATE_CODEX_SYSTEM_INSTRUCTIONS' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-14T11:01:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'spawn_agent',
+            arguments: JSON.stringify({ agent_type: 'producer', prompt: 'PRIVATE_CODEX_PROMPT_2' }),
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-14T11:02:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'collab_agent_spawn_begin', skill: 'video-cut', message_text: 'PRIVATE_CODEX_MSG' },
+        }),
+        'NOT VALID JSON {{{',
+      ].join('\n') + '\n',
     );
+
+    // 5c. OpenCode split JSON storage: message/*.json (nested time.created + mode) and part/*.json (state.input + state.time.start + private output) + corrupt JSON
     const opencodeDir = mktmp();
     write(
       opencodeDir,
-      'session-1.json',
+      'message/ses_1/msg_1.json',
       JSON.stringify({
-        updatedAt: '2026-12-14T12:00:00Z',
-        agent_name: 'producer',
-        content: 'DO NOT LEAK OPENCODE CONTENT',
+        id: 'msg_1',
+        sessionID: 'ses_1',
+        role: 'assistant',
+        mode: 'producer',
+        time: { created: 1734177600000, completed: 1734177610000 },
+        content: 'PRIVATE_OPENCODE_CONTENT_3',
       }),
     );
+    write(
+      opencodeDir,
+      'part/msg_1/prt_1.json',
+      JSON.stringify({
+        id: 'prt_1',
+        type: 'tool',
+        tool: 'skill',
+        state: {
+          status: 'completed',
+          input: { skill_name: 'video-cut', prompt: 'PRIVATE_OPENCODE_PROMPT' },
+          output: 'PRIVATE_OPENCODE_TOOL_OUTPUT',
+          time: { start: 1734177700, end: 1734177710 },
+        },
+      }),
+    );
+    write(opencodeDir, 'part/msg_1/corrupt.json', '{broken json');
+
+    // 5d. Antigravity transcript.jsonl: invoke_subagent toolCall + read_file on SKILL.md + truncated tail line
     const agyDir = mktmp();
     write(
       agyDir,
-      'conv-1/.system_generated/logs/transcript.jsonl',
-      JSON.stringify({
-        timestamp: '2026-12-14T13:00:00Z',
-        call: { subagent_type: 'producer' },
-        text: 'DO NOT LEAK AGY TEXT',
-      }) + '\n',
+      'conv-real-1/.system_generated/logs/transcript.jsonl',
+      [
+        JSON.stringify({
+          timestamp: '2026-12-14T13:00:00.000Z',
+          role: 'assistant',
+          toolCalls: [
+            { name: 'invoke_subagent', arguments: { TypeName: 'producer', Role: 'Video Producer', Prompt: 'PRIVATE_AGY_PROMPT_4' } },
+            { name: 'read_file', arguments: { Path: '/workspace/skills/own/video-cut/SKILL.md' } },
+          ],
+          text: 'PRIVATE_AGY_ASSISTANT_TEXT',
+        }),
+        '{"timestamp":"2026-12-14T13:05:00Z","toolCalls":[',
+      ].join('\n') + '\n',
     );
+
     const multi = inspectAgentMonitor(root, {
-      dirs: { claude: txDir, codex: codexDir, opencode: opencodeDir, antigravity: agyDir },
+      dirs: { claude: claudeRealDir, codex: codexDir, opencode: opencodeDir, antigravity: agyDir },
     });
     const sources = new Set(multi.recentActivity.map((e) => e.source));
-    assert.ok(sources.has('claude-transcript'), 'detects Claude Code');
-    assert.ok(sources.has('codex-session'), 'detects Codex');
-    assert.ok(sources.has('opencode-session'), 'detects OpenCode');
-    assert.ok(sources.has('antigravity-transcript'), 'detects Antigravity');
+    assert.ok(sources.has('claude-transcript'), 'detects Claude Code real format');
+    assert.ok(sources.has('codex-session'), 'detects Codex CLI stringified arguments format');
+    assert.ok(sources.has('opencode-session'), 'detects OpenCode split JSON storage format');
+    assert.ok(sources.has('antigravity-transcript'), 'detects Antigravity invoke_subagent + SKILL.md format');
+    // Both agent:producer AND skill:video-cut detected across providers
+    assert.ok(multi.recentActivity.some((e) => e.provider === 'codex' && e.id === 'agent:producer'));
+    assert.ok(multi.recentActivity.some((e) => e.provider === 'opencode' && e.id === 'skill:video-cut'));
+    assert.ok(multi.recentActivity.some((e) => e.provider === 'antigravity' && e.id === 'skill:video-cut'));
     const serialized = JSON.stringify(multi);
-    assert.equal(serialized.includes('DO NOT LEAK'), false, 'never leaks prompt/content text from any provider');
+    assert.equal(/PRIVATE_(CLAUDE|CODEX|OPENCODE|AGY)/.test(serialized), false, 'never leaks prompts, instructions, content, or tool outputs');
     assert.equal(multi.coverage.universal, false, 'honestly reports non-universal passive scope');
     assert.equal(multi.coverage.activePush, true);
     assert.equal(multi.coverage.providers.length, 4);

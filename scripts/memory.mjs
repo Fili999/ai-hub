@@ -36,10 +36,18 @@ const out = (data, text) => console.log(flags.json ? JSON.stringify(data, null, 
 if (cmd === 'layers') {
   const arch = inspectMemoryArchitecture(HUB_ROOT);
   const romInt = arch.layers.ROM.integrity;
+  const romStatusLabel =
+    romInt.status === 'verified'
+      ? `verified (${romInt.checkedCount} files)`
+      : romInt.status === 'incomplete'
+        ? `INCOMPLETE (${romInt.untracked.length} unverified)`
+        : romInt.status === 'tampered'
+          ? `TAMPERED (${romInt.tampered.length} changed, ${romInt.missingFromDisk.length} missing)`
+          : 'no-baseline';
   out(
     arch,
     [
-      `ROM: ${arch.layers.ROM.files} files (~${arch.layers.ROM.estimatedTokens} est. tok, ${arch.layers.ROM.strict ? 'strict ro' : 'ro'}, OS lock ${romInt.osLockedCount}/${romInt.osTotalCount}, integrity ${romInt.baselineRecorded ? (romInt.ok ? 'ok' : `TAMPERED(${romInt.tampered.length})`) : 'no-baseline'})`,
+      `ROM: ${arch.layers.ROM.files} files (~${arch.layers.ROM.estimatedTokens} est. tok, ${arch.layers.ROM.strict ? 'strict ro' : 'ro'}, OS lock ${romInt.osLockedCount}/${romInt.osTotalCount}, integrity ${romStatusLabel})`,
       `RAM: ${arch.layers.RAM.sessionsCount} sessions (${arch.layers.RAM.privateSessionsCount} private), ${arch.layers.RAM.entriesCount} entries (~${arch.layers.RAM.estimatedTokens} est. tok, retention ${arch.layers.RAM.retention}, default ${arch.layers.RAM.defaultVisibility}, git-ignored)`,
       `SSD: ${arch.layers.SSD.notesCount} notes (~${arch.layers.SSD.estimatedTokens} est. tok, mode ${arch.layers.SSD.mode}, write ${arch.layers.SSD.writePolicy})`,
     ].join('\n'),
@@ -52,15 +60,23 @@ if (cmd === 'rom') {
   try {
     if (sub === 'verify' || !sub) {
       const res = verifyRomIntegrity(HUB_ROOT);
+      const summaryLine =
+        res.status === 'verified'
+          ? `✔ SHA-256 verified (${res.checkedCount} locked ROM files including workflows/ and templates/).`
+          : res.status === 'no-baseline'
+            ? 'ℹ No ROM baseline recorded yet. Run "npm run memory -- rom baseline" to create one.'
+            : res.status === 'incomplete'
+              ? `⚠ Integrity incomplete: ${res.untracked.length} unverified file(s) not in baseline: ${res.untracked.join(', ')}`
+              : `✖ Integrity failed (${res.baselineCorrupt ? 'corrupt baseline; ' : ''}tampered: ${res.tampered.map((x) => x.relPath).join(', ') || 'none'}; missing: ${res.missingFromDisk.join(', ') || 'none'})`;
       out(
         res,
         [
-          `ROM baseline: ${res.baselineRecorded ? res.recordedAt : 'not recorded'}`,
-          `OS read-only lock: ${res.osLockedCount}/${res.osTotalCount} policy files`,
-          res.ok ? '✔ Integrity verified.' : `✖ Tampered: ${res.tampered.map((x) => x.relPath).join(', ')} ${res.missingFromDisk.length ? `Missing: ${res.missingFromDisk.join(', ')}` : ''}`.trim(),
+          `ROM baseline (${res.baselinePath}): ${res.baselineRecorded ? res.recordedAt : res.baselineCorrupt ? 'CORRUPT' : 'not recorded'}`,
+          `OS read-only lock: ${res.osLockedCount}/${res.osTotalCount} files (baseline locked: ${res.baselineOsReadOnly ? 'yes' : 'no'})`,
+          summaryLine,
         ].join('\n'),
       );
-      process.exit(res.ok ? 0 : 1);
+      process.exit(res.status === 'verified' || res.status === 'no-baseline' ? 0 : 1);
     } else if (sub === 'baseline') {
       const res = recordRomBaseline(HUB_ROOT);
       out({ ok: true, ...res }, `✔ ROM SHA-256 baseline recorded for ${res.count} policy files.`);
@@ -124,14 +140,22 @@ if (cmd === 'ram') {
       });
       out(res, res.content);
     } else if (sub === 'cleanup') {
-      const res = cleanupRam(HUB_ROOT, { sessionId: str(flags.session) ?? null, all: Boolean(flags.all) });
+      const res = cleanupRam(HUB_ROOT, {
+        sessionId: str(flags.session) ?? null,
+        all: Boolean(flags.all),
+        confirm: Boolean(flags.confirm),
+        actor: callerActor,
+        agent: callerAgent,
+      });
       out({ ok: true, ...res }, t('ram.cleanedUp', { count: res.removed.length }));
     } else if (sub === 'status') {
       const sid = str(flags.session) ?? subRest[0];
       const mutating = flags.status !== undefined || flags.step !== undefined || flags.progress !== undefined || flags.task !== undefined || flags.agent !== undefined || flags.project !== undefined || flags.model !== undefined || flags.visibility !== undefined;
       if (sid && mutating) {
         const res = updateRamStatus(HUB_ROOT, sid, {
-          agent: str(flags.agent),
+          agent: str(flags.agent) ?? callerAgent ?? undefined,
+          callerAgent: callerAgent ?? (callerActor === 'agent' ? str(flags.agent) ?? null : undefined),
+          actor: callerActor,
           visibility: str(flags.visibility),
           allowedAgents: allowAgents,
           project: str(flags.project),
@@ -156,7 +180,9 @@ if (cmd === 'ram') {
       const sid = str(flags.session) ?? subRest[0];
       const q = str(flags.question) ?? str(flags.body) ?? subRest.slice(1).join(' ');
       const res = askRamQuestion(HUB_ROOT, sid, {
-        agent: str(flags.agent),
+        agent: str(flags.agent) ?? callerAgent ?? undefined,
+        callerAgent: callerAgent ?? (callerActor === 'agent' ? str(flags.agent) ?? null : undefined),
+        actor: callerActor,
         visibility: str(flags.visibility),
         allowedAgents: allowAgents,
         project: str(flags.project),
@@ -169,10 +195,15 @@ if (cmd === 'ram') {
       const sid = str(flags.session) ?? subRest[0];
       const qid = str(flags.id) ?? subRest[1];
       const ans = str(flags.answer) ?? str(flags.body) ?? subRest.slice(2).join(' ');
-      const res = answerRamQuestion(HUB_ROOT, sid, qid, ans);
+      const res = answerRamQuestion(HUB_ROOT, sid, qid, ans, { actor: callerActor, agent: callerAgent });
       out({ ok: true, ...res }, `✔ Answered ${res.question.id} in ${res.sessionId}`);
     } else if (sub === 'questions') {
-      const qs = listRamQuestions(HUB_ROOT, { sessionId: str(flags.session) ?? null, includeAnswered: Boolean(flags.all) });
+      const qs = listRamQuestions(HUB_ROOT, {
+        sessionId: str(flags.session) ?? null,
+        includeAnswered: Boolean(flags.all),
+        actor: callerActor,
+        agent: callerAgent,
+      });
       out(
         qs,
         qs.length

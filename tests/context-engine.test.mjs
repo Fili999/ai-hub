@@ -7,7 +7,7 @@ import path from 'node:path';
 import { REPO, cleanupAfter, makeHub, run, write } from './helpers.mjs';
 import { contextBudgetPolicy } from '../scripts/lib/budget.mjs';
 import { buildContextPlan, extractRelevantExcerpt } from '../scripts/lib/context.mjs';
-import { MEMORY_INDEX_PARTS, addNote, ensureMemoryIndex } from '../scripts/lib/memory.mjs';
+import { MEMORY_INDEX_PARTS, addNote, ensureMemoryIndex, searchMemoryIndex } from '../scripts/lib/memory.mjs';
 import { writeRamEntry } from '../scripts/lib/ram.mjs';
 
 cleanupAfter();
@@ -150,4 +150,92 @@ test('selective SSD I/O: lightweight metadata index avoids reading unrelated SSD
   const inc = ensureMemoryIndex(root);
   assert.equal(inc.stats.parsed, 1, 'incremental index parses only the changed note');
   assert.equal(inc.stats.reused, 4, 'unchanged notes stay cached');
+});
+
+test('SSD index reliability: rapid same-size edit, steady-state zero-read, delete/rename, unreadable file, and secret notes', () => {
+  const root = makeHub();
+  const f1 = addNote(root, {
+    type: 'lesson',
+    title: 'Rapid edit target',
+    body: 'Initial token marker Alpha1111 in body.',
+    tags: ['perf'],
+  });
+  const f2 = addNote(root, {
+    type: 'decision',
+    title: 'Note to rename',
+    body: 'Renameable architecture note.',
+    tags: ['arch'],
+  });
+  const f3 = addNote(root, {
+    type: 'metric',
+    title: 'Note to delete',
+    body: 'Temporary metric note.',
+    tags: ['temp'],
+  });
+
+  // 1. Cold build
+  const t0 = Date.now();
+  const cold = ensureMemoryIndex(root, { nowMs: t0 });
+  assert.equal(cold.stats.total, 3);
+  assert.equal(cold.stats.parsed, 3);
+
+  // 2. Rapid modification with IDENTICAL byte size AND identical mtime (simulates coarse filesystem tick!)
+  const abs1 = path.join(root, f1);
+  const origStat = fs.lstatSync(abs1);
+  const origContent = fs.readFileSync(abs1, 'utf8');
+  const replaced = origContent.replace('Alpha1111', 'Omega9999');
+  assert.equal(Buffer.byteLength(replaced, 'utf8'), Buffer.byteLength(origContent, 'utf8'), 'exact same byte length');
+  fs.writeFileSync(abs1, replaced, 'utf8');
+  fs.utimesSync(abs1, origStat.atime, origStat.mtime); // pin identical mtime!
+
+  const afterRapid = ensureMemoryIndex(root, { nowMs: t0 + 10 });
+  assert.equal(afterRapid.stats.parsed, 1, 'racy-window SHA-256 catches same-size rapid edit even with identical mtime');
+  assert.ok(searchMemoryIndex(afterRapid.entries, 'Omega9999').length === 1);
+  assert.ok(searchMemoryIndex(afterRapid.entries, 'Alpha1111').length === 0);
+
+  // 3. Steady-state (>3s after file mtimes and index write) -> ZERO hash checks and ZERO reparses
+  const steadyT = t0 + 10_000;
+  ensureMemoryIndex(root, { nowMs: steadyT, force: true }); // record indexedAtNs at steadyT (>2s newer than file mtimes)
+  const steady = ensureMemoryIndex(root, { nowMs: steadyT + 5000 });
+  assert.equal(steady.stats.parsed, 0);
+  assert.equal(steady.stats.hashVerified, 0, 'steady-state unchanged files require zero disk reads');
+  assert.equal(steady.stats.reused, 3);
+
+  // 4. Delete f3 and rename f2 -> index drops deleted & old name, picks up renamed file
+  fs.rmSync(path.join(root, f3));
+  const renamedRel = f2.replace(/\.md$/, '-renamed.md');
+  fs.renameSync(path.join(root, f2), path.join(root, renamedRel));
+  const afterMove = ensureMemoryIndex(root, { nowMs: steadyT + 6000 });
+  assert.equal(afterMove.stats.total, 2);
+  assert.ok(afterMove.entries.some((e) => e.file === renamedRel));
+  assert.ok(!afterMove.entries.some((e) => e.file === f3 || e.file === f2));
+
+  // 5. Note containing a secret is flagged in problems and NEVER leaks secret into index summary/keywords
+  const secretToken = `ghp_${'z'.repeat(36)}`;
+  write(
+    root,
+    'memory/lessons/2026-12-14-leaked.md',
+    `---\ntype: lesson\ntitle: "Leaked note"\ndate: 2026-12-14\n---\n\n# Leaked note\n\nNever commit ${secretToken} in code.\n`,
+  );
+  const afterSecret = ensureMemoryIndex(root, { nowMs: steadyT + 7000 });
+  assert.ok(afterSecret.problems.some((p) => p.level === 'error' && /leaked\.md/.test(p.file)));
+  const indexDisk = fs.readFileSync(path.join(root, ...MEMORY_INDEX_PARTS), 'utf8');
+  assert.equal(indexDisk.includes(secretToken), false, 'secret token is never written to index/memoryindex.json');
+  const leakedEntry = afterSecret.entries.find((e) => e.file.endsWith('leaked.md'));
+  assert.equal(leakedEntry.summary, '');
+  assert.deepEqual(leakedEntry.keywords, []);
+
+  // 6. Unreadable file (POSIX non-root chmod 000) does not crash and reports a warning cleanly
+  if (process.platform !== 'win32' && (typeof process.getuid !== 'function' || process.getuid() !== 0)) {
+    const lockedNote = path.join(root, 'memory/lessons/2026-12-14-unreadable.md');
+    write(root, 'memory/lessons/2026-12-14-unreadable.md', '---\ntype: lesson\ntitle: "Unreadable"\n---\nBody.\n');
+    fs.chmodSync(lockedNote, 0o000);
+    try {
+      const res = ensureMemoryIndex(root, { nowMs: steadyT + 8000 });
+      assert.equal(res.stats.unreadable, 1);
+      assert.ok(res.problems.some((p) => p.level === 'warn' && /unreadable\.md/.test(p.file)));
+    } finally {
+      fs.chmodSync(lockedNote, 0o644);
+    }
+  }
 });

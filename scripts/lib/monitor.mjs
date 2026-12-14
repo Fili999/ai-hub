@@ -15,11 +15,18 @@ import { claudeDir, listFiles } from './util.mjs';
 
 const MAX_TRANSCRIPT_FILES = 10;
 const TAIL_BYTES = 128 * 1024;
+const MAX_LINE_CHARS = 64 * 1024;
 const STRUCTURED_REF_KEYS = new Set([
   'subagent_type',
+  'subagent',
+  'subagent_name',
   'agent',
   'agent_name',
   'agentName',
+  'agent_type',
+  'agentType',
+  'target_agent',
+  'mode',
   'skill',
   'skill_name',
   'skillName',
@@ -29,6 +36,24 @@ const STRUCTURED_REF_KEYS = new Set([
   'tool_name',
   'name',
 ]);
+const SKIP_TEXT_KEYS = new Set([
+  'prompt',
+  'Prompt',
+  'content',
+  'text',
+  'message_text',
+  'user_prompt',
+  'instructions',
+  'output',
+  'result',
+  'stdout',
+  'stderr',
+  'reasoning',
+  'thinking',
+  'summary',
+]);
+const SKILL_PATH_RE = /(?:^|[\\/])skills[\\/](?:own|external)[\\/](?:[^\\/]+[\\/])?([A-Za-z0-9._-]+)[\\/]SKILL\.md$/i;
+const AGENT_PATH_RE = /(?:^|[\\/])agents[\\/](?:own|external)[\\/](?:[^\\/]+[\\/])?([A-Za-z0-9._-]+)\.(?:md|toml)$/i;
 
 function homeFromEnv(env = process.env) {
   return env.HOME || env.USERPROFILE || os.homedir();
@@ -86,10 +111,11 @@ function buildKnownNameMap(knownIds) {
 
 /**
  * Extracts known hub agent/skill references ONLY from structured metadata keys in a parsed JSON record.
- * Deliberately ignores free-form prompt/message text so conversation content is never parsed or leaked.
+ * Supports stringified JSON `arguments`/`args` (used by Codex/OpenAI tool-call logs) and structured `SKILL.md` paths.
+ * Deliberately ignores free-form prompt/message/content/output fields so conversation text is never parsed or leaked.
  */
 function extractStructuredRefs(obj, knownByName, out, depth = 0) {
-  if (!obj || typeof obj !== 'object' || depth > 5 || out.length >= 20) return;
+  if (!obj || typeof obj !== 'object' || depth > 6 || out.length >= 24) return;
   if (Array.isArray(obj)) {
     for (let i = 0; i < Math.min(obj.length, 30); i++) extractStructuredRefs(obj[i], knownByName, out, depth + 1);
     return;
@@ -97,28 +123,72 @@ function extractStructuredRefs(obj, knownByName, out, depth = 0) {
   const keys = Object.keys(obj);
   for (let i = 0; i < Math.min(keys.length, 40); i++) {
     const k = keys[i];
+    if (SKIP_TEXT_KEYS.has(k)) continue;
     const v = obj[k];
-    if (typeof v === 'string' && STRUCTURED_REF_KEYS.has(k)) {
-      const clean = v.replace(/^(agent|skill):/i, '').trim().toLowerCase();
-      const hits = knownByName.get(clean);
-      if (hits) {
-        for (const h of hits) {
-          // Prefer matching kind when key hints agent vs skill
-          if (/skill/i.test(k) && h.kind !== 'skill') continue;
-          if (/(agent|role|subagent)/i.test(k) && h.kind !== 'agent') continue;
-          out.push(h);
+    if (typeof v === 'string') {
+      if (STRUCTURED_REF_KEYS.has(k)) {
+        const clean = v.replace(/^(agent|skill):/i, '').split(/[/:]/).at(-1)?.trim().toLowerCase() ?? '';
+        const hits = knownByName.get(clean);
+        if (hits) {
+          for (const h of hits) {
+            if (/skill/i.test(k) && h.kind !== 'skill') continue;
+            if (/(agent|role|subagent|mode)/i.test(k) && h.kind !== 'agent') continue;
+            out.push(h);
+          }
+        }
+      } else if ((k === 'arguments' || k === 'args') && v.length <= 16384) {
+        const trimmed = v.trim();
+        if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+          try {
+            extractStructuredRefs(JSON.parse(trimmed), knownByName, out, depth + 1);
+          } catch {
+            /* ignore malformed/truncated arguments string */
+          }
+        }
+      } else if ((k === 'Path' || k === 'path' || k === 'file_path' || k === 'filePath') && v.length <= 1024) {
+        const sm = SKILL_PATH_RE.exec(v);
+        if (sm) {
+          for (const h of knownByName.get(sm[1].toLowerCase()) ?? []) if (h.kind === 'skill') out.push(h);
+        } else {
+          const am = AGENT_PATH_RE.exec(v);
+          if (am) {
+            for (const h of knownByName.get(am[1].toLowerCase()) ?? []) if (h.kind === 'agent') out.push(h);
+          }
         }
       }
-    } else if (v && typeof v === 'object' && k !== 'prompt' && k !== 'content' && k !== 'text' && k !== 'message_text') {
+    } else if (v && typeof v === 'object') {
       extractStructuredRefs(v, knownByName, out, depth + 1);
     }
   }
 }
 
+function normalizeTs(cand) {
+  if (typeof cand === 'string' && !Number.isNaN(Date.parse(cand))) return new Date(cand).toISOString();
+  if (typeof cand === 'number' && Number.isFinite(cand)) {
+    if (cand >= 1e11) return new Date(cand).toISOString();
+    if (cand >= 1e9) return new Date(cand * 1000).toISOString();
+  }
+  return null;
+}
+
 function recordTimestamp(parsed, fallbackMs) {
-  const cand = parsed?.timestamp ?? parsed?.at ?? parsed?.time ?? parsed?.createdAt ?? parsed?.updatedAt;
-  if (typeof cand === 'string' && !Number.isNaN(Date.parse(cand))) return cand;
-  if (typeof cand === 'number' && Number.isFinite(cand) && cand > 1e11) return new Date(cand).toISOString();
+  const candidates = [
+    parsed?.timestamp,
+    parsed?.at,
+    parsed?.createdAt,
+    parsed?.updatedAt,
+    parsed?.time?.created,
+    parsed?.time?.start,
+    parsed?.time?.completed,
+    parsed?.state?.time?.start,
+    parsed?.state?.time?.end,
+    parsed?.payload?.timestamp,
+    parsed?.time,
+  ];
+  for (const c of candidates) {
+    const iso = normalizeTs(c);
+    if (iso) return iso;
+  }
   return new Date(fallbackMs).toISOString();
 }
 
@@ -178,13 +248,14 @@ export function readStructuredToolActivity(knownIds, { dir, source, provider, ex
     const chunks = f.full.endsWith('.json') ? [text] : text.split('\n');
     for (let idx = 0; idx < chunks.length; idx++) {
       const line = chunks[idx].trim();
-      if (!line || line[0] !== '{') continue;
+      if (!line || line[0] !== '{' || line.length > MAX_LINE_CHARS) continue;
       let parsed;
       try {
         parsed = JSON.parse(line);
       } catch {
         continue;
       }
+      if (!parsed || typeof parsed !== 'object') continue;
       const refs = [];
       extractStructuredRefs(parsed, knownByName, refs);
       if (!refs.length) continue;
