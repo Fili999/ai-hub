@@ -5,7 +5,8 @@
 //   node scripts/memory.mjs append memory/lessons/<file>.md --body "…"
 //   node scripts/memory.mjs list [--type …] [--json]
 //   node scripts/memory.mjs layers [--json]
-//   node scripts/memory.mjs ram list|write|read|append|cleanup|status|ask|answer|questions [options] [--json]
+//   node scripts/memory.mjs rom verify|baseline|lock|unlock [--confirm] [--json]
+//   node scripts/memory.mjs ram list|write|read|append|cleanup|status|ask|answer|questions [--visibility shared|private] [--allow-agents a,b] [--as-agent x] [options] [--json]
 // Rejects text with secrets; never overwrites SSD notes. With memory turned off in Settings, SSD commands exit with 3.
 import { HUB_ROOT, parseArgs } from './lib/util.mjs';
 import { readSettings } from './lib/settings.mjs';
@@ -22,58 +23,104 @@ import {
   updateRamStatus,
   writeRamEntry,
 } from './lib/ram.mjs';
-import { inspectMemoryArchitecture } from './lib/memory-manager.mjs';
+import { inspectMemoryArchitecture, lockRomFiles, recordRomBaseline, unlockRomFiles, verifyRomIntegrity } from './lib/memory-manager.mjs';
 import { PermissionError } from './lib/permissions.mjs';
 import { tFor } from './lib/i18n.mjs';
 
 const t = tFor(HUB_ROOT);
-const { flags, positional } = parseArgs(process.argv.slice(2), { boolean: ['json', 'overwrite', 'all', 'create'] });
+const { flags, positional } = parseArgs(process.argv.slice(2), { boolean: ['json', 'overwrite', 'all', 'create', 'confirm'] });
 const [cmd, ...rest] = positional;
 const str = (v) => (v !== undefined && v !== true ? String(v) : undefined);
 const out = (data, text) => console.log(flags.json ? JSON.stringify(data, null, 2) : text);
 
 if (cmd === 'layers') {
   const arch = inspectMemoryArchitecture(HUB_ROOT);
+  const romInt = arch.layers.ROM.integrity;
   out(
     arch,
     [
-      `ROM: ${arch.layers.ROM.files} files (~${arch.layers.ROM.estimatedTokens} est. tok, ${arch.layers.ROM.strict ? 'strict ro' : 'ro'})`,
-      `RAM: ${arch.layers.RAM.sessionsCount} sessions, ${arch.layers.RAM.entriesCount} entries (~${arch.layers.RAM.estimatedTokens} est. tok, retention ${arch.layers.RAM.retention}, git-ignored)`,
+      `ROM: ${arch.layers.ROM.files} files (~${arch.layers.ROM.estimatedTokens} est. tok, ${arch.layers.ROM.strict ? 'strict ro' : 'ro'}, OS lock ${romInt.osLockedCount}/${romInt.osTotalCount}, integrity ${romInt.baselineRecorded ? (romInt.ok ? 'ok' : `TAMPERED(${romInt.tampered.length})`) : 'no-baseline'})`,
+      `RAM: ${arch.layers.RAM.sessionsCount} sessions (${arch.layers.RAM.privateSessionsCount} private), ${arch.layers.RAM.entriesCount} entries (~${arch.layers.RAM.estimatedTokens} est. tok, retention ${arch.layers.RAM.retention}, default ${arch.layers.RAM.defaultVisibility}, git-ignored)`,
       `SSD: ${arch.layers.SSD.notesCount} notes (~${arch.layers.SSD.estimatedTokens} est. tok, mode ${arch.layers.SSD.mode}, write ${arch.layers.SSD.writePolicy})`,
     ].join('\n'),
   );
   process.exit(0);
 }
 
+if (cmd === 'rom') {
+  const [sub] = rest;
+  try {
+    if (sub === 'verify' || !sub) {
+      const res = verifyRomIntegrity(HUB_ROOT);
+      out(
+        res,
+        [
+          `ROM baseline: ${res.baselineRecorded ? res.recordedAt : 'not recorded'}`,
+          `OS read-only lock: ${res.osLockedCount}/${res.osTotalCount} policy files`,
+          res.ok ? '✔ Integrity verified.' : `✖ Tampered: ${res.tampered.map((x) => x.relPath).join(', ')} ${res.missingFromDisk.length ? `Missing: ${res.missingFromDisk.join(', ')}` : ''}`.trim(),
+        ].join('\n'),
+      );
+      process.exit(res.ok ? 0 : 1);
+    } else if (sub === 'baseline') {
+      const res = recordRomBaseline(HUB_ROOT);
+      out({ ok: true, ...res }, `✔ ROM SHA-256 baseline recorded for ${res.count} policy files.`);
+    } else if (sub === 'lock') {
+      const res = lockRomFiles(HUB_ROOT);
+      out({ ok: true, ...res }, `✔ Locked ${res.locked.length} ROM policy files at OS read-only (0444) and updated SHA-256 baseline.`);
+    } else if (sub === 'unlock') {
+      const res = unlockRomFiles(HUB_ROOT, { confirm: Boolean(flags.confirm) });
+      out({ ok: true, ...res }, `✔ Unlocked ${res.unlocked.length} ROM policy files for authorized user editing (0644).`);
+    } else {
+      console.error(t('memory.usage'));
+      process.exit(2);
+    }
+    process.exit(0);
+  } catch (e) {
+    console.error(`✖ ${e.message}`);
+    process.exit(2);
+  }
+}
+
 if (cmd === 'ram') {
   const [sub, ...subRest] = rest;
+  const callerAgent = str(flags['as-agent']) ?? null;
+  const callerActor = callerAgent ? 'agent' : str(flags.actor) === 'agent' ? 'agent' : 'user';
+  const allowAgents = str(flags['allow-agents']) ? str(flags['allow-agents']).split(',') : undefined;
   try {
     if (sub === 'list' || !sub) {
-      const sessions = listRamSessions(HUB_ROOT);
+      const sessions = listRamSessions(HUB_ROOT, { actor: callerActor, agent: callerAgent });
       out(
         sessions,
         sessions.length
-          ? sessions.map((s) => `${s.sessionId} (${s.entryCount} files, ~${s.estimatedTokens} est. tok${s.expired ? ', expired' : ''})`).join('\n')
+          ? sessions.map((s) => `${s.sessionId} [${s.visibility}${s.ownerAgent ? `:${s.ownerAgent}` : ''}] (${s.entryCount} files, ~${s.estimatedTokens} est. tok${s.expired ? ', expired' : ''})`).join('\n')
           : t('ram.noSessions'),
       );
     } else if (sub === 'write') {
       const res = writeRamEntry(HUB_ROOT, str(flags.session) ?? subRest[0], str(flags.file) ?? subRest[1], str(flags.body) ?? str(flags.content) ?? '', {
         overwrite: Boolean(flags.overwrite),
         task: str(flags.task),
-        agent: str(flags.agent),
+        agent: str(flags.agent) ?? callerAgent ?? undefined,
+        visibility: str(flags.visibility),
+        allowedAgents: allowAgents,
+        actor: callerActor,
       });
       out({ ok: true, ...res }, t('vfs.cliWritten', { path: res.vpath }));
     } else if (sub === 'append') {
       const res = appendRamEntry(HUB_ROOT, str(flags.session) ?? subRest[0], str(flags.file) ?? subRest[1], str(flags.body) ?? str(flags.content) ?? '', {
         createIfMissing: Boolean(flags.create),
         task: str(flags.task),
-        agent: str(flags.agent),
+        agent: str(flags.agent) ?? callerAgent ?? undefined,
+        visibility: str(flags.visibility),
+        allowedAgents: allowAgents,
+        actor: callerActor,
       });
       out({ ok: true, ...res }, t('vfs.cliAppended', { path: res.vpath }));
     } else if (sub === 'read') {
       const res = readRamEntry(HUB_ROOT, str(flags.session) ?? subRest[0], str(flags.file) ?? subRest[1], {
         query: str(flags.query) ?? '',
         maxChars: Number(flags['max-chars']) > 0 ? Number(flags['max-chars']) : null,
+        actor: callerActor,
+        agent: callerAgent,
       });
       out(res, res.content);
     } else if (sub === 'cleanup') {
@@ -81,10 +128,12 @@ if (cmd === 'ram') {
       out({ ok: true, ...res }, t('ram.cleanedUp', { count: res.removed.length }));
     } else if (sub === 'status') {
       const sid = str(flags.session) ?? subRest[0];
-      const mutating = flags.status !== undefined || flags.step !== undefined || flags.progress !== undefined || flags.task !== undefined || flags.agent !== undefined || flags.project !== undefined || flags.model !== undefined;
+      const mutating = flags.status !== undefined || flags.step !== undefined || flags.progress !== undefined || flags.task !== undefined || flags.agent !== undefined || flags.project !== undefined || flags.model !== undefined || flags.visibility !== undefined;
       if (sid && mutating) {
         const res = updateRamStatus(HUB_ROOT, sid, {
           agent: str(flags.agent),
+          visibility: str(flags.visibility),
+          allowedAgents: allowAgents,
           project: str(flags.project),
           task: str(flags.task),
           status: str(flags.status) ?? 'running',
@@ -94,12 +143,12 @@ if (cmd === 'ram') {
         });
         out({ ok: true, ...res }, `✔ RAM session ${res.sessionId}: ${res.meta.status}${res.meta.currentStep ? ` — ${res.meta.currentStep}` : ''}`);
       } else {
-        const sessions = listRamSessions(HUB_ROOT);
+        const sessions = listRamSessions(HUB_ROOT, { actor: callerActor, agent: callerAgent });
         const picked = sid ? sessions.filter((s) => s.sessionId === sid) : sessions;
         out(
           sid ? (picked[0] ?? null) : picked,
           picked.length
-            ? picked.map((s) => `[${s.status}] ${s.sessionId}${s.agent ? ` (${s.agent})` : ''}${s.project ? ` · ${s.project}` : ''}${s.currentStep ? ` — ${s.currentStep}` : ''}${s.openQuestionsCount ? ` (${s.openQuestionsCount} open Q)` : ''}`).join('\n')
+            ? picked.map((s) => `[${s.status}] ${s.sessionId} [${s.visibility}]${s.agent ? ` (${s.agent})` : ''}${s.project ? ` · ${s.project}` : ''}${s.currentStep ? ` — ${s.currentStep}` : ''}${s.openQuestionsCount ? ` (${s.openQuestionsCount} open Q)` : ''}`).join('\n')
             : t('ram.noSessions'),
         );
       }
@@ -108,6 +157,8 @@ if (cmd === 'ram') {
       const q = str(flags.question) ?? str(flags.body) ?? subRest.slice(1).join(' ');
       const res = askRamQuestion(HUB_ROOT, sid, {
         agent: str(flags.agent),
+        visibility: str(flags.visibility),
+        allowedAgents: allowAgents,
         project: str(flags.project),
         task: str(flags.task),
         text: q,

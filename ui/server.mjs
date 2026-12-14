@@ -40,7 +40,7 @@ import { verifyEntry } from '../scripts/lib/approval.mjs';
 import { contextBudgetPolicy, savingRules } from '../scripts/lib/budget.mjs';
 import { MemoryError, addNote } from '../scripts/lib/memory.mjs';
 import { RamError, answerRamQuestion, appendRamEntry, askRamQuestion, cleanupRam, readRetrievalMetrics, updateRamStatus, writeRamEntry } from '../scripts/lib/ram.mjs';
-import { inspectMemoryArchitecture } from '../scripts/lib/memory-manager.mjs';
+import { inspectMemoryArchitecture, lockRomFiles, recordRomBaseline, unlockRomFiles } from '../scripts/lib/memory-manager.mjs';
 import { deleteModelProfile, resolveModelMatrix, saveModelConfig, setActiveModelProfile } from '../scripts/lib/model-config.mjs';
 import { inspectAgentMonitor } from '../scripts/lib/monitor.mjs';
 import { PermissionError } from '../scripts/lib/permissions.mjs';
@@ -673,21 +673,47 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
 
     'GET /api/lab/memory': () => inspectMemoryArchitecture(root),
 
+    'POST /api/lab/memory/rom/baseline': () => {
+      return exclusive(() => {
+        const result = recordRomBaseline(root);
+        tick({ skipAutoSync: true });
+        return { ok: true, ...result };
+      });
+    },
+
+    'POST /api/lab/memory/rom/lock': (b) => {
+      if (typeof b.locked !== 'boolean') throw new HubError('Field "locked" must be true or false.', 400);
+      if (b.locked === false && b.confirm !== true) throw new HubError(tr('server.confirmNeeded'), 400);
+      return exclusive(() => {
+        try {
+          const result = b.locked ? lockRomFiles(root) : unlockRomFiles(root, { confirm: true });
+          tick({ skipAutoSync: true });
+          return { ok: true, locked: b.locked, ...result };
+        } catch (e) {
+          throw new HubError(e.message, 400);
+        }
+      });
+    },
+
     'POST /api/lab/memory/ram/write': (b) => {
       const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
       const file = str(b.file, 'file', { max: 120 });
       const content = str(b.content, 'content', { max: 200_000 });
       const task = str(b.task, 'task', { optional: true, max: 200 });
       const agent = str(b.agent, 'agent', { optional: true, max: 80 });
+      const visibility = str(b.visibility, 'visibility', { optional: true, max: 20 });
+      const allowedAgents = Array.isArray(b.allowedAgents)
+        ? list(b.allowedAgents, 'allowedAgents', (x) => x.length <= 80, { max: 20 })
+        : str(b.allowedAgents, 'allowedAgents', { optional: true, max: 400 });
       const mode = b.append === true ? 'append' : 'write';
       const overwrite = b.overwrite === true;
       return exclusive(() => {
         try {
           const result =
             mode === 'append'
-              ? appendRamEntry(root, sessionId, file, content, { createIfMissing: true, task, agent })
-              : writeRamEntry(root, sessionId, file, content, { overwrite, task, agent });
-          tick();
+              ? appendRamEntry(root, sessionId, file, content, { createIfMissing: true, task, agent, visibility, allowedAgents, actor: 'user' })
+              : writeRamEntry(root, sessionId, file, content, { overwrite, task, agent, visibility, allowedAgents, actor: 'user' });
+          tick({ skipAutoSync: true });
           return { ok: true, result };
         } catch (e) {
           if (e instanceof PermissionError) throw new HubError(e.message, 403);
@@ -835,6 +861,10 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
       const status = str(b.status, 'status', { optional: true, max: 30 }) ?? 'running';
       const agent = str(b.agent, 'agent', { optional: true, max: 80 });
+      const visibility = str(b.visibility, 'visibility', { optional: true, max: 20 });
+      const allowedAgents = Array.isArray(b.allowedAgents)
+        ? list(b.allowedAgents, 'allowedAgents', (x) => x.length <= 80, { max: 20 })
+        : str(b.allowedAgents, 'allowedAgents', { optional: true, max: 400 });
       const project = str(b.project, 'project', { optional: true, max: 60 });
       const task = str(b.task, 'task', { optional: true, max: 200 });
       const currentStep = str(b.currentStep, 'currentStep', { optional: true, max: 240 });
@@ -842,7 +872,7 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       const progress = b.progress !== undefined && b.progress !== null && b.progress !== '' ? Number(b.progress) : undefined;
       return exclusive(() => {
         try {
-          const result = updateRamStatus(root, sessionId, { agent, project, task, status, currentStep, progress, model });
+          const result = updateRamStatus(root, sessionId, { agent, visibility, allowedAgents, project, task, status, currentStep, progress, model });
           tick({ skipAutoSync: true });
           return { ok: true, ...result };
         } catch (e) {
@@ -857,6 +887,10 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       const sessionId = str(b.sessionId, 'sessionId', { max: 64 });
       const text = str(b.text, 'text', { max: 1000 });
       const agent = str(b.agent, 'agent', { optional: true, max: 80 });
+      const visibility = str(b.visibility, 'visibility', { optional: true, max: 20 });
+      const allowedAgents = Array.isArray(b.allowedAgents)
+        ? list(b.allowedAgents, 'allowedAgents', (x) => x.length <= 80, { max: 20 })
+        : str(b.allowedAgents, 'allowedAgents', { optional: true, max: 400 });
       const project = str(b.project, 'project', { optional: true, max: 60 });
       const task = str(b.task, 'task', { optional: true, max: 200 });
       const options = Array.isArray(b.options)
@@ -864,7 +898,7 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
         : str(b.options, 'options', { optional: true, max: 400 }) ?? '';
       return exclusive(() => {
         try {
-          const result = askRamQuestion(root, sessionId, { agent, project, task, text, options });
+          const result = askRamQuestion(root, sessionId, { agent, visibility, allowedAgents, project, task, text, options });
           tick({ skipAutoSync: true });
           return { ok: true, ...result };
         } catch (e) {
@@ -895,9 +929,12 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
     'GET /api/lab/fs/tree': (_b, q) => {
       const vp = (q.get('path') ?? '/').slice(0, 300);
       const depth = Math.min(Math.max(Number(q.get('depth')) || 4, 1), 6);
+      const agent = (q.get('agent') ?? '').slice(0, 80) || null;
+      const actor = agent || q.get('actor') === 'agent' ? 'agent' : 'user';
       try {
-        return vfsTree(root, vp, { actor: 'agent', maxDepth: depth });
+        return vfsTree(root, vp, { actor, agent, maxDepth: depth });
       } catch (e) {
+        if (e instanceof PermissionError) throw new HubError(e.message, 403);
         if (e instanceof VfsError) throw new HubError(e.message, e.code === 'ENOENT' ? 404 : 400);
         throw e;
       }
@@ -905,9 +942,12 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
 
     'GET /api/lab/fs/ls': (_b, q) => {
       const vp = (q.get('path') ?? '/').slice(0, 300);
+      const agent = (q.get('agent') ?? '').slice(0, 80) || null;
+      const actor = agent || q.get('actor') === 'agent' ? 'agent' : 'user';
       try {
-        return vfsLs(root, vp, { actor: 'agent' });
+        return vfsLs(root, vp, { actor, agent });
       } catch (e) {
+        if (e instanceof PermissionError) throw new HubError(e.message, 403);
         if (e instanceof VfsError) throw new HubError(e.message, e.code === 'ENOENT' ? 404 : 400);
         throw e;
       }
@@ -918,9 +958,12 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       if (!vp) throw new HubError('Missing query parameter "path".', 400);
       const maxChars = Math.min(Math.max(Number(q.get('maxChars')) || 24000, 100), 100000);
       const metaOnly = q.get('meta') === '1';
+      const agent = (q.get('agent') ?? '').slice(0, 80) || null;
+      const actor = agent || q.get('actor') === 'agent' ? 'agent' : 'user';
       try {
-        return vfsCat(root, vp, { actor: 'agent', maxChars, metadataOnly: metaOnly });
+        return vfsCat(root, vp, { actor, agent, maxChars, metadataOnly: metaOnly });
       } catch (e) {
+        if (e instanceof PermissionError) throw new HubError(e.message, 403);
         if (e instanceof VfsError) throw new HubError(e.message, e.code === 'ENOENT' ? 404 : e.code === 'EACCES' ? 403 : 400);
         throw e;
       }
@@ -932,9 +975,12 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
       const vp = (q.get('path') ?? '/').slice(0, 300);
       const layer = q.get('layer') && /^(ROM|RAM|SSD)$/i.test(q.get('layer')) ? q.get('layer').toUpperCase() : null;
       const maxMatches = Math.min(Math.max(Number(q.get('limit')) || 40, 1), 100);
+      const agent = (q.get('agent') ?? '').slice(0, 80) || null;
+      const actor = agent || q.get('actor') === 'agent' ? 'agent' : 'user';
       try {
-        return vfsGrep(root, pattern, vp, { actor: 'agent', layer, maxMatches });
+        return vfsGrep(root, pattern, vp, { actor, agent, layer, maxMatches });
       } catch (e) {
+        if (e instanceof PermissionError) throw new HubError(e.message, 403);
         if (e instanceof VfsError) throw new HubError(e.message, 400);
         throw e;
       }
@@ -942,6 +988,8 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
 
     'GET /api/lab/fs/find': (_b, q) => {
       const vp = (q.get('path') ?? '/').slice(0, 300);
+      const agent = (q.get('agent') ?? '').slice(0, 80) || null;
+      const actor = agent || q.get('actor') === 'agent' ? 'agent' : 'user';
       try {
         return vfsFind(
           root,
@@ -954,9 +1002,10 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
             limit: Math.min(Math.max(Number(q.get('limit')) || 100, 1), 300),
           },
           vp,
-          { actor: 'agent' },
+          { actor, agent },
         );
       } catch (e) {
+        if (e instanceof PermissionError) throw new HubError(e.message, 403);
         if (e instanceof VfsError) throw new HubError(e.message, 400);
         throw e;
       }

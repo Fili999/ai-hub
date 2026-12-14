@@ -326,6 +326,14 @@ export default function create(ctx) {
     // RAM write form
     const ramSessionIn = h('input', { type: 'text', placeholder: t('ui.lab.mem.sessionPlaceholder'), value: 'lab-session' });
     const ramFileIn = h('input', { type: 'text', placeholder: t('ui.lab.mem.filePlaceholder'), value: 'scratchpad.md' });
+    const ramVisSel = h(
+      'select',
+      { 'aria-label': 'RAM visibility' },
+      h('option', { value: 'shared', selected: (ram.defaultVisibility ?? 'shared') === 'shared' }, 'shared'),
+      h('option', { value: 'private', selected: ram.defaultVisibility === 'private' }, 'private'),
+    );
+    const ramAgentIn = h('input', { type: 'text', placeholder: t('ui.lab.mem.ramOwnerPlaceholder') });
+    const ramAllowIn = h('input', { type: 'text', placeholder: t('ui.lab.mem.ramAllowPlaceholder') });
     const ramTaskIn = h('input', { type: 'text', placeholder: t('ui.lab.mem.taskPlaceholder') });
     const ramBodyIn = h('textarea', { rows: 3, placeholder: t('ui.lab.mem.contentPlaceholder') });
 
@@ -335,6 +343,9 @@ export default function create(ctx) {
           sessionId: ramSessionIn.value.trim(),
           file: ramFileIn.value.trim(),
           task: ramTaskIn.value.trim() || undefined,
+          agent: ramAgentIn.value.trim() || undefined,
+          visibility: ramVisSel.value,
+          allowedAgents: ramAllowIn.value.trim() || undefined,
           content: ramBodyIn.value,
           append: appendMode,
           overwrite: !appendMode,
@@ -401,11 +412,86 @@ export default function create(ctx) {
         h('dd', null, `${rom.policyFiles.length} (${fmtBytes(rom.policyFiles.reduce((s0, f) => s0 + f.size, 0))})`),
         h('dt', null, t('ui.lab.mem.configFiles')),
         h('dd', null, `${rom.configFiles.length} (validated APIs only)`),
+        h('dt', null, t('ui.lab.mem.romIntegrity')),
+        h(
+          'dd',
+          null,
+          `OS lock ${rom.integrity?.osLockedCount ?? 0}/${rom.integrity?.osTotalCount ?? 0} · ${
+            rom.integrity?.baselineRecorded
+              ? rom.integrity.ok
+                ? 'SHA-256 verified'
+                : `${rom.integrity.tampered.length} tampered`
+              : 'baseline not recorded'
+          }`,
+        ),
         h('dt', null, 'External managed'),
         h('dd', null, `${rom.externalManagedCount} read-only files`),
         h('dt', null, 'Total estimate'),
         h('dd', null, `${fmtBytes(rom.bytes)} · ~${rom.estimatedTokens} est. tok`),
       ),
+      h(
+        'div',
+        { class: 'actions-row' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn small',
+            onclick: async () => {
+              try {
+                const r = await api.labRomBaseline();
+                toast(`Recorded SHA-256 baseline for ${r.count} ROM policy file(s).`);
+                await loadAll();
+              } catch (e) {
+                toast(e.message, 'error');
+              }
+            },
+          },
+          t('ui.lab.mem.romBaselineBtn'),
+        ),
+        rom.integrity?.osLocked
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn small',
+                onclick: async () => {
+                  const ok = await confirmDialog({
+                    title: t('ui.lab.mem.romUnlockTitle'),
+                    body: t('ui.lab.mem.romUnlockBody'),
+                    confirmLabel: t('ui.lab.mem.romUnlockBtn'),
+                  });
+                  if (!ok) return;
+                  try {
+                    const r = await api.labRomLock(false, true);
+                    toast(`Unlocked ${r.unlocked.length} ROM policy file(s).`);
+                    await loadAll();
+                  } catch (e) {
+                    toast(e.message, 'error');
+                  }
+                },
+              },
+              t('ui.lab.mem.romUnlockBtn'),
+            )
+          : h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn small primary',
+                onclick: async () => {
+                  try {
+                    const r = await api.labRomLock(true);
+                    toast(`Locked ${r.locked.length} ROM policy file(s) at OS read-only (0444).`);
+                    await loadAll();
+                  } catch (e) {
+                    toast(e.message, 'error');
+                  }
+                },
+              },
+              t('ui.lab.mem.romLockBtn'),
+            ),
+      ),
+      rom.integrity?.limitation ? h('p', { class: 'hint' }, rom.integrity.limitation) : null,
       h(
         'div',
         { class: 'lab-list-scroll' },
@@ -417,7 +503,13 @@ export default function create(ctx) {
               'div',
               { class: 'lab-mini-head' },
               h('code', null, f.vpath),
-              h('span', { class: `badge ${f.protection === 'locked' ? 'medium' : ''}` }, f.protection),
+              h(
+                'div',
+                { class: 'actions-row' },
+                f.osReadOnly ? h('span', { class: 'badge ok' }, 'OS 0444') : null,
+                f.integrityStatus === 'tampered' ? h('span', { class: 'badge high' }, 'tampered') : null,
+                h('span', { class: `badge ${f.protection === 'locked' ? 'medium' : ''}` }, f.protection),
+              ),
             ),
             h('span', { class: 'hint' }, `${f.relPath} · ${fmtBytes(f.size)} · ~${f.estimatedTokens} est. tok`),
           ),
@@ -455,6 +547,27 @@ export default function create(ctx) {
                 class: 'chip',
                 'aria-pressed': String(ram.retention === val),
                 onclick: () => ram.retention !== val && saveSetting('memory.ramRetention', val),
+              },
+              val,
+            ),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'field' },
+        h('label', null, t('ui.lab.mem.ramVisibility')),
+        h(
+          'div',
+          { class: 'chips' },
+          ['shared', 'private'].map((val) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'chip',
+                'aria-pressed': String((ram.defaultVisibility ?? 'shared') === val),
+                onclick: () => (ram.defaultVisibility ?? 'shared') !== val && saveSetting('memory.ramDefaultVisibility', val),
               },
               val,
             ),
@@ -523,6 +636,7 @@ export default function create(ctx) {
                   h(
                     'div',
                     { class: 'actions-row' },
+                    sess.visibility === 'private' ? h('span', { class: 'badge medium' }, `private${sess.ownerAgent ? `:${sess.ownerAgent}` : ''}`) : h('span', { class: 'badge' }, 'shared'),
                     sess.expired ? h('span', { class: 'badge medium' }, 'expired') : h('span', { class: 'badge ok' }, 'active'),
                     h(
                       'button',
@@ -570,7 +684,8 @@ export default function create(ctx) {
         'div',
         { class: 'lab-inline-form' },
         h('strong', null, t('ui.lab.mem.newRamTitle')),
-        h('div', { class: 'lab-inline-row' }, ramSessionIn, ramFileIn),
+        h('div', { class: 'lab-inline-row' }, ramSessionIn, ramFileIn, ramVisSel),
+        h('div', { class: 'lab-inline-row' }, ramAgentIn, ramAllowIn),
         ramTaskIn,
         ramBodyIn,
         h(
@@ -1935,6 +2050,24 @@ export default function create(ctx) {
       h('div', { class: 'cmd' }, h('code', null, 'npm run memory -- ram ask --session my-task --agent planner --question "Use SQLite or JSON?" --options "SQLite,JSON"')),
     );
 
+    const coverageSec = h(
+      'section',
+      { class: 'panel stack' },
+      h('div', { class: 'lab-mini-head' }, h('h3', null, t('ui.lab.monitor.coverageTitle')), h('span', { class: 'badge' }, mon.coverage?.passiveEnabled ? 'Passive logs: ON' : 'Passive logs: OFF')),
+      h('p', { class: 'hint' }, t('ui.lab.monitor.coverageNote')),
+      h(
+        'div',
+        { class: 'chips' },
+        (mon.coverage?.providers ?? []).map((p) =>
+          h(
+            'span',
+            { class: `badge ${p.passiveActive ? 'ok' : p.enabled ? 'medium' : ''}` },
+            `${p.id}: push✓ · passive:${p.passiveActive ? `${p.passiveSource} (${p.eventsFound})` : p.dirExists ? 'off' : 'no logs'}`,
+          ),
+        ),
+      ),
+    );
+
     return h(
       'div',
       { class: 'stack' },
@@ -1945,11 +2078,12 @@ export default function create(ctx) {
         h('div', { class: 'lab-stat' }, h('span', { class: 'k' }, 'Active Sessions'), h('span', { class: 'v' }, String(sum.activeSessions ?? 0))),
         h('div', { class: 'lab-stat' }, h('span', { class: 'k' }, 'Running'), h('span', { class: 'v' }, String(sum.runningCount ?? 0))),
         h('div', { class: 'lab-stat' }, h('span', { class: 'k' }, 'Open Questions'), h('span', { class: 'v', style: sum.openQuestionsCount ? { color: 'var(--amber)' } : undefined }, String(sum.openQuestionsCount ?? 0))),
-        h('div', { class: 'lab-stat' }, h('span', { class: 'k' }, 'Blocked / Done'), h('span', { class: 'v' }, `${sum.blockedCount ?? 0} / ${sum.doneCount ?? 0}`)),
+        h('div', { class: 'lab-stat' }, h('span', { class: 'k' }, 'Private / Blocked'), h('span', { class: 'v' }, `${sum.privateSessions ?? 0} / ${sum.blockedCount ?? 0}`)),
       ),
       openQuestionsSec,
       sessionsSec,
       rosterSec,
+      coverageSec,
       h('div', { class: 'lab-grid-2' }, recentSec, postSec),
     );
   }

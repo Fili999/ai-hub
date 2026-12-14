@@ -17,6 +17,8 @@ const { flags, positional } = parseArgs(process.argv.slice(2), { boolean: ['json
 const [cmd, ...rest] = positional;
 const str = (v) => (v !== undefined && v !== true ? String(v) : undefined);
 const actor = str(flags.actor) === 'user' ? 'user' : 'agent';
+const callerAgent = str(flags['as-agent']) ?? str(flags.agent) ?? null;
+const allowAgents = str(flags['allow-agents']) ? str(flags['allow-agents']).split(',') : undefined;
 const out = (data, text) => console.log(flags.json ? JSON.stringify(data, null, 2) : text);
 
 function parseRange(spec) {
@@ -30,7 +32,7 @@ function parseRange(spec) {
 
 try {
   if (cmd === 'ls') {
-    const r = ls(HUB_ROOT, rest[0] ?? '/', { actor, recursive: Boolean(flags.recursive), depth: Number(flags.depth) || 1 });
+    const r = ls(HUB_ROOT, rest[0] ?? '/', { actor, agent: callerAgent, recursive: Boolean(flags.recursive), depth: Number(flags.depth) || 1 });
     out(
       r,
       r.entries.length
@@ -38,7 +40,7 @@ try {
         : t('vfs.cliEmptyDir'),
     );
   } else if (cmd === 'tree') {
-    const r = tree(HUB_ROOT, rest[0] ?? '/', { actor, maxDepth: Number(flags.depth) || 4 });
+    const r = tree(HUB_ROOT, rest[0] ?? '/', { actor, agent: callerAgent, maxDepth: Number(flags.depth) || 4 });
     out(r, r.text);
   } else if (cmd === 'cat') {
     if (!rest[0]) {
@@ -48,6 +50,7 @@ try {
     const { startLine, endLine } = parseRange(str(flags.lines));
     const r = cat(HUB_ROOT, rest[0], {
       actor,
+      agent: callerAgent,
       startLine,
       endLine,
       maxChars: Number(flags['max-chars']) > 0 ? Number(flags['max-chars']) : null,
@@ -67,6 +70,7 @@ try {
     }
     const r = grep(HUB_ROOT, pattern, target, {
       actor,
+      agent: callerAgent,
       caseSensitive: Boolean(flags.case),
       regex: Boolean(flags.regex),
       maxMatches: Number(flags.limit) > 0 ? Number(flags.limit) : 50,
@@ -94,7 +98,7 @@ try {
         limit: Number(flags.limit) > 0 ? Number(flags.limit) : 100,
       },
       target,
-      { actor },
+      { actor, agent: callerAgent },
     );
     out(
       r,
@@ -115,7 +119,9 @@ try {
       tags: str(flags.tags) ? str(flags.tags).split(',') : [],
       project: str(flags.project) ?? '',
       task: str(flags.task),
-      agent: str(flags.agent),
+      agent: callerAgent,
+      visibility: str(flags.visibility),
+      allowedAgents: allowAgents,
     });
     out({ ok: true, ...r }, t('vfs.cliWritten', { path: r.vpath }));
   } else if (cmd === 'append') {
@@ -125,6 +131,7 @@ try {
     }
     const r = append(HUB_ROOT, rest[0], str(flags.content) ?? '', {
       actor,
+      agent: callerAgent,
       createIfMissing: Boolean(flags.create),
     });
     out({ ok: true, ...r }, t('vfs.cliAppended', { path: r.vpath }));

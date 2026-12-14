@@ -7,11 +7,14 @@ import path from 'node:path';
 import { parseFrontmatter, toList } from './frontmatter.mjs';
 import { listFiles, slugify, toPosix } from './util.mjs';
 import { secretInText } from './repo.mjs';
-import { UnsafePathError, appendFileSafe, createFileExclusive, relParts, safeDir } from './safefs.mjs';
+import { UnsafePathError, appendFileSafe, createFileExclusive, readFileSafe, relParts, safeDir, writeFileSafe } from './safefs.mjs';
+import { estimateTokens } from './usage.mjs';
 import { norm, stems } from './text.mjs';
 import { tFor } from './i18n.mjs';
 
 export const MEMORY_DIR = 'memory';
+export const MEMORY_INDEX_PARTS = Object.freeze(['index', 'memoryindex.json']);
+export const MEMORY_INDEX_FORMAT = 1;
 
 /** Note types and their folders (as they appear in Obsidian). */
 export const TYPES = {
@@ -201,4 +204,177 @@ function excerpt(body, q) {
   const lines = body.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('# '));
   const hits = lines.filter((l) => stems(l).some((s) => q.includes(s)));
   return (hits.length ? hits : lines).slice(0, 3).join(' · ').slice(0, 400);
+}
+
+/** Compact summary (first non-heading lines, up to 240 chars) for the lightweight SSD metadata index. */
+function compactSummary(body) {
+  const lines = String(body ?? '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('# '));
+  return lines.slice(0, 3).join(' · ').slice(0, 240);
+}
+
+/**
+ * Lightweight incremental SSD metadata index (`index/memoryindex.json`, Git-ignored via `index/*.json`).
+ * Reads a note file from disk ONLY when it is new or its `mtimeMs`/`size` changed since the last index build.
+ * Never stores full note bodies or text from files flagged by `memorySecret()`.
+ */
+export function ensureMemoryIndex(root, { force = false } = {}) {
+  const t = tFor(root);
+  const dir = path.join(root, MEMORY_DIR);
+  if (!fs.existsSync(dir)) return { entries: [], problems: [], stats: { total: 0, reused: 0, parsed: 0, indexWritten: false } };
+
+  try {
+    safeDir(root, [MEMORY_DIR], { t });
+  } catch {
+    return {
+      entries: [],
+      problems: [{ level: 'error', file: MEMORY_DIR, message: t('memory.problemUnsafeDir') }],
+      stats: { total: 0, reused: 0, parsed: 0, indexWritten: false },
+    };
+  }
+
+  let prevDoc = null;
+  if (!force) {
+    try {
+      const raw = readFileSafe(root, [...MEMORY_INDEX_PARTS], { maxBytes: 2 * 1024 * 1024, t });
+      const parsed = JSON.parse(raw.content);
+      if (parsed?.format === MEMORY_INDEX_FORMAT && parsed.entries && typeof parsed.entries === 'object') prevDoc = parsed;
+    } catch {
+      prevDoc = null;
+    }
+  }
+  const prevEntries = prevDoc?.entries ?? {};
+
+  const files = listFiles(dir, { maxDepth: 4, maxFiles: 5000 }).filter(
+    (f) => f.endsWith('.md') && !f.startsWith('.obsidian/') && f !== 'README.md',
+  );
+  const nextMap = {};
+  const entries = [];
+  const problems = [];
+  let reused = 0;
+  let parsed = 0;
+  let changed = !prevDoc || Object.keys(prevEntries).length !== files.length;
+
+  for (const rel of files) {
+    const file = `${MEMORY_DIR}/${rel}`;
+    const full = path.join(dir, rel);
+    let st;
+    try {
+      st = fs.lstatSync(full);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+    } catch {
+      continue;
+    }
+    const mtimeMs = Math.round(st.mtimeMs);
+    const prev = prevEntries[file];
+
+    if (prev && prev.mtimeMs === mtimeMs && prev.size === st.size) {
+      reused++;
+      nextMap[file] = prev;
+      if (Array.isArray(prev.problems)) problems.push(...prev.problems);
+      if (prev.valid) entries.push(prev);
+      continue;
+    }
+
+    changed = true;
+    parsed++;
+    let text;
+    try {
+      text = readFileSafe(root, [MEMORY_DIR, ...rel.split('/')], { maxBytes: 128 * 1024, truncate: true, t }).content;
+    } catch {
+      continue;
+    }
+
+    const fileProblems = [];
+    const { data, body, error } = parseFrontmatter(text);
+    const why = memorySecret(text, t);
+    if (why) fileProblems.push({ level: 'error', file, message: t('memory.problemSecret', { file, why }) });
+    if (error || !TYPES[data.type] || !data.title) {
+      fileProblems.push({ level: 'warn', file, message: t('memory.problemMissingFields', { file, types: Object.keys(TYPES).join(', ') }) });
+      const rec = { file, valid: false, size: st.size, mtimeMs, problems: fileProblems };
+      nextMap[file] = rec;
+      problems.push(...fileProblems);
+      continue;
+    }
+
+    const title = String(data.title);
+    const tags = toList(data.tags).map(String);
+    const project = data.project ? String(data.project) : null;
+    const cleanBody = body.trim();
+    const titleTagStems = new Set([...stems(title), ...stems(tags.join(' '))]);
+    // Never cache summary or body keywords from a file flagged as containing a secret
+    const keywords = why ? [] : [...new Set(stems(cleanBody).filter((s) => !titleTagStems.has(s)))].slice(0, 48);
+    const rec = {
+      file,
+      valid: true,
+      type: data.type,
+      title,
+      date: data.date ? String(data.date) : null,
+      tags,
+      project,
+      summary: why ? '' : compactSummary(cleanBody),
+      keywords,
+      size: st.size,
+      mtimeMs,
+      bodyChars: cleanBody.length,
+      estimatedTokens: estimateTokens(cleanBody.length + title.length),
+      ...(fileProblems.length ? { problems: fileProblems } : {}),
+    };
+    nextMap[file] = rec;
+    if (fileProblems.length) problems.push(...fileProblems);
+    entries.push(rec);
+  }
+
+  let indexWritten = false;
+  if (changed) {
+    try {
+      const doc = { format: MEMORY_INDEX_FORMAT, updatedAt: new Date().toISOString(), entries: nextMap };
+      writeFileSafe(root, [...MEMORY_INDEX_PARTS], JSON.stringify(doc, null, 2) + '\n', { overwrite: true, maxBytes: 2 * 1024 * 1024, t });
+      indexWritten = true;
+    } catch {
+      /* read-only or restricted root: in-memory metadata still returned cleanly */
+    }
+  }
+
+  return { entries, problems, stats: { total: entries.length, reused, parsed, indexWritten } };
+}
+
+/**
+ * Metadata-only search over `ensureMemoryIndex()` entries — zero full Markdown file reads on disk.
+ * Mirrors `searchMemory()` weighting (title: 3, tags: 2, keywords: 1, phrase in summary: +2).
+ */
+export function searchMemoryIndex(entries, query, { type, tag, project, limit = 5 } = {}) {
+  const q = [...new Set(stems(query))];
+  const qNorm = norm(query);
+  const out = [];
+  for (const n of entries) {
+    if (type && n.type !== type) continue;
+    if (tag && !(n.tags ?? []).includes(tag)) continue;
+    if (project && n.project !== project) continue;
+    const titleSet = new Set(stems(n.title));
+    const tagSet = new Set(stems((n.tags ?? []).join(' ')));
+    const kwSet = new Set(n.keywords ?? []);
+    let score = 0;
+    for (const s of q) score += (titleSet.has(s) ? 3 : 0) + (tagSet.has(s) ? 2 : 0) + (kwSet.has(s) ? 1 : 0);
+    if (q.length > 1 && qNorm && norm(`${n.title} ${n.summary ?? ''}`).includes(qNorm)) score += 2;
+    if (!q.length || score > 0) {
+      out.push({
+        file: n.file,
+        type: n.type,
+        title: n.title,
+        date: n.date,
+        tags: n.tags ?? [],
+        project: n.project ?? null,
+        score,
+        summary: n.summary ?? '',
+        size: n.size ?? 0,
+        estimatedTokens: n.estimatedTokens ?? estimateTokens((n.bodyChars ?? 0) + n.title.length),
+      });
+    }
+  }
+  return out
+    .sort((a, b) => b.score - a.score || String(b.date).localeCompare(String(a.date)))
+    .slice(0, limit);
 }

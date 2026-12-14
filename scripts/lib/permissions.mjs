@@ -193,6 +193,7 @@ export function permissionSummary(settings = {}) {
       enabled: settings['memory.ramEnabled'] !== false,
       retention: settings['memory.ramRetention'] ?? '24h',
       retentionHours: parseRetentionHours(settings['memory.ramRetention']),
+      defaultVisibility: settings['memory.ramDefaultVisibility'] ?? 'shared',
       agentAccess: settings['memory.ramEnabled'] !== false ? 'rw' : 'ro',
       gitTracked: false,
     },

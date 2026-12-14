@@ -191,6 +191,17 @@ export const SCHEMA = {
     label: 'RAM retention window',
     help: 'How long temporary RAM sessions stay on disk before automatic cleanup marks and removes them.',
   },
+  'memory.ramDefaultVisibility': {
+    section: 'memory',
+    type: 'enum',
+    values: ['shared', 'private'],
+    valueLabels: { shared: 'Shared across agents', private: 'Private to owning agent' },
+    default: 'shared',
+    label: 'Default RAM session isolation',
+    help:
+      'Shared: any agent can read collaborative RAM scratchpads via VFS. ' +
+      'Private: each RAM session is isolated to its owner agent (plus any explicitly allowlisted peer agents); other agents cannot read, search, or list it through VFS.',
+  },
   'memory.romStrict': {
     section: 'memory',
     type: 'boolean',

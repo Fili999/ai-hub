@@ -120,11 +120,11 @@ Resolution happens through `providers.json` adapters during `npm run sync` (or a
 
 ### Live Agent Monitor & Questions (RAM `_meta.json` & `qa.md`)
 
-RAM session metadata (`.tmp/ram/<sessionId>/_meta.json`, Git-ignored) optionally records `{ project, agent, status: "idle"|"running"|"waiting_question"|"blocked"|"done", currentStep, progress, model, events[], questions[] }`. Open questions and user answers are mirrored to `/memory/ram/<sessionId>/qa.md` and streamed to the Lab **Agent Monitor** via SSE (`scripts/lib/monitor.mjs`). All fields are secret-scanned before writing.
+RAM session metadata (`.tmp/ram/<sessionId>/_meta.json`, Git-ignored) records `{ project, agent, ownerAgent, visibility: "shared"|"private", allowedAgents[], status: "idle"|"running"|"waiting_question"|"blocked"|"done", currentStep, progress, model, events[], questions[] }`. Private sessions are accessible only to `user`, `ownerAgent`, and `allowedAgents` across RAM and VFS operations (`ls`, `cat`, `grep`, `find`, `write`, `append`, `tree`). Open questions and user answers are mirrored to `/memory/ram/<sessionId>/qa.md` and streamed to the Lab **Agent Monitor** via SSE (`scripts/lib/monitor.mjs`), alongside metadata-only passive local session readers for supported tools (Claude Code, Codex, OpenCode, Antigravity) and an explicit per-tool `coverage` matrix. All fields are secret-scanned before writing.
 
-### Context Engine Metrics (`scripts/lib/context.mjs`, `npm run context`)
+### Context Engine Metrics & Incremental SSD Index (`scripts/lib/context.mjs`, `index/memoryindex.json`)
 
-Every context plan returns `{ stages, selected, deferred, skippedAlreadyLoaded, metrics }`, where token counts are documented heuristic estimates (`~3.5 chars/token, ±30%` via `scripts/lib/usage.mjs`).
+SSD note discovery uses the lightweight Git-ignored metadata index `index/memoryindex.json` (`ensureMemoryIndex`, `searchMemoryIndex`): unchanged notes are ranked without reading their Markdown body from disk, and full reads happen strictly for selected notes within budget. Every context plan returns `{ stages, selected, deferred, skippedAlreadyLoaded, metrics }`, including `ssdNotesRead`, `ssdIndexReused`, and `ssdIndexParsed`, with documented heuristic token estimates (`~3.5 chars/token, ±30%` via `scripts/lib/usage.mjs`).
 
 ## Planned (Not Yet Read by Code)
 

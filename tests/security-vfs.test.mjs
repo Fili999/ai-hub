@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { cleanupAfter, linkDir, linkFile, makeHub, mktmp, run, snapshotTree, write } from './helpers.mjs';
 import { VfsError, append, cat, find, grep, ls, normalizeVPath, tree, write as vfsWrite } from '../scripts/lib/vfs.mjs';
+import { PermissionError } from '../scripts/lib/permissions.mjs';
+import { writeSettings } from '../scripts/lib/settings.mjs';
 import { addNote } from '../scripts/lib/memory.mjs';
 import { writeRamEntry } from '../scripts/lib/ram.mjs';
 
@@ -130,4 +132,70 @@ test('VFS security: symlink and junction attacks on directories, files, and hard
   assert.throws(() => vfsWrite(root, '/memory/ram/real-sess/huge.md', 'x'.repeat(1000), { maxBytes: 100 }), VfsError);
 
   assert.deepEqual(snapshotTree(outside), before, 'outside folder is byte-for-byte untouched after all attacks');
+});
+
+test('RAM privacy & session isolation: private sessions block foreign agents even when exact path is known', () => {
+  const root = makeHub();
+  writeRamEntry(root, 'priv-plan', 'draft.md', 'Confidential planner scratchpad marker ALPHA77.\n', {
+    agent: 'planner',
+    visibility: 'private',
+    allowedAgents: ['reviewer'],
+  });
+  writeRamEntry(root, 'shared-work', 'notes.md', 'Collaborative shared scratchpad marker BETA88.\n', {
+    agent: 'planner',
+    visibility: 'shared',
+  });
+
+  // 1. Owner agent ('planner'), allowlisted peer ('reviewer') and human ('user') can read
+  assert.match(cat(root, '/memory/ram/priv-plan/draft.md', { actor: 'agent', agent: 'planner' }).content, /ALPHA77/);
+  assert.match(cat(root, '/memory/ram/priv-plan/draft.md', { actor: 'agent', agent: 'reviewer' }).content, /ALPHA77/);
+  assert.match(cat(root, '/memory/ram/priv-plan/draft.md', { actor: 'user' }).content, /ALPHA77/);
+
+  // 2. Foreign agent ('tester') who guesses the exact path is blocked with PermissionError (RAM_PRIVATE)
+  assert.throws(
+    () => cat(root, '/memory/ram/priv-plan/draft.md', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => ls(root, '/memory/ram/priv-plan', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => tree(root, '/memory/ram/priv-plan', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => vfsWrite(root, '/memory/ram/priv-plan/inject.md', 'Injected', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  assert.throws(
+    () => append(root, '/memory/ram/priv-plan/draft.md', 'Appended', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  // Anonymous agent (no agent identity) is also blocked from private sessions
+  assert.throws(
+    () => cat(root, '/memory/ram/priv-plan/draft.md', { actor: 'agent' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+
+  // 3. Discovery ops (ls /memory/ram, grep, find) silently hide private sessions from unauthorized agents
+  const testerLs = ls(root, '/memory/ram', { actor: 'agent', agent: 'tester' });
+  assert.deepEqual(testerLs.entries.map((e) => e.name), ['shared-work']);
+  const testerGrep = grep(root, 'ALPHA77', '/', { actor: 'agent', agent: 'tester' });
+  assert.equal(testerGrep.matches.length, 0, 'grep leaks zero matches from private RAM session');
+  const testerFind = find(root, { layer: 'RAM' }, '/', { actor: 'agent', agent: 'tester' });
+  assert.ok(testerFind.results.every((r) => r.sessionId !== 'priv-plan'));
+  assert.ok(testerFind.results.some((r) => r.sessionId === 'shared-work'));
+
+  // 4. Setting memory.ramDefaultVisibility = 'private' makes newly created sessions private by default
+  writeSettings(root, { 'memory.ramDefaultVisibility': 'private' });
+  const autoPriv = writeRamEntry(root, 'auto-priv', 'step.md', 'Private by default.', { agent: 'implementer' });
+  assert.equal(autoPriv.visibility, 'private');
+  assert.throws(
+    () => cat(root, '/memory/ram/auto-priv/step.md', { actor: 'agent', agent: 'tester' }),
+    (e) => e instanceof PermissionError && e.code === 'RAM_PRIVATE',
+  );
+  // CLI --as-agent enforcement
+  assert.equal(run('fs.mjs', ['cat', '/memory/ram/auto-priv/step.md', '--as-agent', 'tester'], { root }).code, 3);
+  assert.equal(run('fs.mjs', ['cat', '/memory/ram/auto-priv/step.md', '--as-agent', 'implementer'], { root }).code, 0);
 });
