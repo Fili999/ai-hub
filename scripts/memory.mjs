@@ -23,7 +23,14 @@ import {
   updateRamStatus,
   writeRamEntry,
 } from './lib/ram.mjs';
-import { inspectMemoryArchitecture, lockRomFiles, recordRomBaseline, unlockRomFiles, verifyRomIntegrity } from './lib/memory-manager.mjs';
+import {
+  formatRomPartialError,
+  inspectMemoryArchitecture,
+  lockRomFiles,
+  recordRomBaseline,
+  unlockRomFiles,
+  verifyRomIntegrity,
+} from './lib/memory-manager.mjs';
 import { PermissionError } from './lib/permissions.mjs';
 import { tFor } from './lib/i18n.mjs';
 
@@ -88,7 +95,11 @@ if (cmd === 'layers') {
       process.exitCode = 2;
     }
   } catch (e) {
+    if (flags.json && e?.partial) {
+      console.log(JSON.stringify({ ok: false, error: e.message, partial: e.partial }, null, 2));
+    }
     console.error(`✖ ${e.message}`);
+    for (const line of formatRomPartialError(e, t)) console.error(line);
     process.exitCode = 2;
   }
 } else if (cmd === 'ram') {

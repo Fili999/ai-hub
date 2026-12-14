@@ -675,9 +675,13 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
 
     'POST /api/lab/memory/rom/baseline': () => {
       return exclusive(() => {
-        const result = recordRomBaseline(root);
-        tick({ skipAutoSync: true });
-        return { ok: true, ...result };
+        try {
+          const result = recordRomBaseline(root);
+          tick({ skipAutoSync: true });
+          return { ok: true, ...result };
+        } catch (e) {
+          throw new HubError(e.message, 400);
+        }
       });
     },
 
@@ -690,7 +694,10 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
           tick({ skipAutoSync: true });
           return { ok: true, locked: b.locked, ...result };
         } catch (e) {
-          throw new HubError(e.message, 400);
+          const detail = e?.partial
+            ? ` Partial operation (manual recovery may be required): applied=[${(e.partial.applied ?? []).join(', ')}], rollbackFailed=[${(e.partial.rollbackFailed ?? []).map((x) => x.relPath).join(', ')}].`
+            : '';
+          throw new HubError(`${e.message}${detail}`, 400);
         }
       });
     },
