@@ -1,6 +1,6 @@
 {
   "name": "ai-hub",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Open-source context engineering and multi-agent hub (skills, agents, workflows, Unix VFS, ROM/RAM/SSD memory, model profiles & Lab) for Claude Code, Codex, Antigravity CLI and local models.",
   "license": "MIT",
