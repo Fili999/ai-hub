@@ -8,8 +8,7 @@ download, open, and the hub starts in the browser. The zip/clone way of getting 
 - The app contains the hub files (`hub/`) and a private Node. On first launch `scripts/app-launcher.mjs` copies the hub
   to **`~/AI Hub`** (Windows: `C:\Users\<you>\AI Hub`), a normal visible folder: skills, agents, memory, git sync all work
   as in a cloned hub. Override the place with the `AI_HUB_HOME` environment variable.
-- Updating the app updates the program files in that folder but never overwrites a file you changed, never brings back a
-  file you deleted, and never touches your own skills (`scripts/lib/appdata.mjs`, tested in `tests/app.test.mjs`).
+- Updating the app (either by downloading a new release or via the built-in **one-click / automatic updater** in `scripts/lib/updater.mjs`, which verifies `ai-hub-update.tar.gz` against `SHA256SUMS.txt`) updates the program files in that folder without ever overwriting a file you changed, resurrecting a file you deleted, or touching your own skills, settings or memory (`scripts/lib/appdata.mjs`, tested in `tests/app.test.mjs` and `tests/updater.test.mjs`).
 - No terminal window: the hub stops by itself 5 minutes after the last browser page is closed (`--idle-minutes`).
   Opening the app again while it runs just opens the page again.
 - **Mac**: a small stay-open applet (Dock icon, Quit really stops the hub) runs `Contents/Resources/start.sh`, which starts the
