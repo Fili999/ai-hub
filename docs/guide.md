@@ -182,7 +182,7 @@ Via the interface (**Install** tab) or terminal:
 
 Accepted links: `https://github.com/user/repo`, links to subfolders or branches, `user/repo`, `git@github.com:user/repo.git`, or local folders.
 
-**Scope assignment.** A skill can be *global* (visible to all agents and orchestrator) or *assigned* to specific agents (scoped to their context). Assignment can be changed anytime in item details or via `npm run link`.
+**Scope assignment.** A skill can be *global* (visible to all agents and orchestrator) or *assigned* to specific agents (scoped to their context). Assignment can be changed anytime in item details or via `npm run link`. During sync, converted agents automatically receive direct paths to their assigned skills; enabling **Sync only global skills to AI tool skill folders** (`tokens.globalSkillsOnly` in Settings or **Lab → Diagnostics**, or `npm run sync -- --global-skills-only`) omits agent-assigned skills from global AI tool skill folders so they do not consume system-prompt skill budget in every session.
 
 **Before trusting.** An external skill contains instructions and potentially executable scripts. The preview estimates risk (`low`, `medium`, `high`) by checking for scripts, shell commands, network access, `curl | sh`, and destructive operations. This is an aid, not an audit: review what you install.
 

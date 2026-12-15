@@ -548,7 +548,7 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
         throw new HubError(e.message);
       }
       const values = await exclusive(() => writeSettings(root, b.values));
-      const affectsSync = Object.keys(b.values ?? {}).some((k) => k.startsWith('providers.') || k.startsWith('models.'));
+      const affectsSync = Object.keys(b.values ?? {}).some((k) => k.startsWith('providers.') || k.startsWith('models.') || k === 'tokens.globalSkillsOnly');
       const autoSync = affectsSync ? await maybeAutoSync('settings') : { ran: false, skipped: true, reason: 'unrelated-setting' };
       tick({ skipAutoSync: true });
       return { ok: true, values, autoSync };
@@ -647,6 +647,8 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
           activeProfile: models.activeProfile,
           savingLevel: settings['tokens.savingLevel'],
           contextBudget: settings['tokens.contextBudget'],
+          globalSkillsOnly: Boolean(settings['tokens.globalSkillsOnly']),
+          scopedSkillsCount: index.skills.filter((s) => s.scope === 'assigned').length,
           budgetPolicy: budget,
           savingRules: rules,
         },

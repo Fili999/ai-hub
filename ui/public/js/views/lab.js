@@ -1680,6 +1680,17 @@ export default function create(ctx) {
           ),
         ),
         h(
+          'label',
+          { class: 'check' },
+          h('input', {
+            type: 'checkbox',
+            checked: Boolean(a.globalSkillsOnly),
+            onchange: (e) => saveSetting('tokens.globalSkillsOnly', e.target.checked),
+          }),
+          h('span', null, t('ui.lab.diag.globalSkillsOnly')),
+          a.scopedSkillsCount ? h('span', { class: 'badge' }, `${a.scopedSkillsCount} assigned`) : null,
+        ),
+        h(
           'div',
           { class: 'lab-stat-grid' },
           h('div', { class: 'lab-stat' }, h('span', { class: 'k' }, 'ROM estimate'), h('span', { class: 'v' }, `~${m.ROM.estimatedTokens}`), h('span', { class: 'sub' }, `${m.ROM.files} files · ${fmtBytes(m.ROM.bytes)}`)),

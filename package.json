@@ -1,6 +1,6 @@
 {
   "name": "ai-hub",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Open-source hub of skills, agents, workflows and teams for Claude Code, Codex, Antigravity CLI and local models. Configure it your way.",
   "license": "MIT",

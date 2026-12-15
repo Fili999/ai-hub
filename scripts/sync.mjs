@@ -24,7 +24,7 @@ import { isInside } from './lib/safefs.mjs';
 import { tFor } from './lib/i18n.mjs';
 
 const t = tFor(HUB_ROOT);
-const { flags } = parseArgs(process.argv.slice(2), { boolean: ['dry-run', 'force', 'quiet', 'claude-md', 'instructions', 'no-prune'] });
+const { flags } = parseArgs(process.argv.slice(2), { boolean: ['dry-run', 'force', 'quiet', 'claude-md', 'instructions', 'no-prune', 'global-skills-only'] });
 const mode = flags.mode && flags.mode !== true ? String(flags.mode) : 'auto';
 if (!['auto', 'link', 'copy'].includes(mode)) {
   console.error(`✖ ${t('sync.badMode')}`);
@@ -39,6 +39,7 @@ const log = (...a) => {
 // ---- which tools, and where
 const all = loadProviders(HUB_ROOT);
 const settings = readSettings(HUB_ROOT);
+const globalSkillsOnly = Boolean(flags['global-skills-only'] || settings['tokens.globalSkillsOnly']);
 const requestedProject = flags.project && flags.project !== true ? String(flags.project).trim() : null;
 const modelConfig = loadModelConfig(HUB_ROOT, { project: requestedProject });
 let targets;
@@ -117,7 +118,9 @@ function place(w) {
 
 // ---- what is wanted (the same for every tool), minus what must not be activated
 const items = [];
+const approvedSkills = new Map();
 const skipped = [];
+let scopedSkillsOmitted = 0;
 const lock = loadLock(HUB_ROOT);
 const hashes = new Map();
 for (const e of [...index.skills, ...index.agents]) {
@@ -133,6 +136,13 @@ for (const e of [...index.skills, ...index.agents]) {
   if (!isSafeName(e.name)) {
     skipped.push(t('sync.skipName', { id: e.id }));
     continue;
+  }
+  if (e.kind === 'skill') {
+    approvedSkills.set(e.name, e);
+    if (globalSkillsOnly && e.scope === 'assigned' && e.name !== 'orchestrator') {
+      scopedSkillsOmitted++;
+      continue;
+    }
   }
   items.push(e);
 }
@@ -161,7 +171,11 @@ for (const p of targets) {
       const text = fs.readFileSync(src, 'utf8');
       const { data, body } = parseFrontmatter(text);
       const resolved = resolveAgentModelPolicy(p, e.name, data, modelConfig);
-      const conv = convertAgent(p, { name: e.name, data, body, text }, { resolved });
+      const assignedSkills = (e.skills ?? [])
+        .map((skName) => approvedSkills.get(skName))
+        .filter(Boolean)
+        .map((sk) => ({ name: sk.name, description: sk.description, file: path.join(HUB_ROOT, sk.file) }));
+      const conv = convertAgent(p, { name: e.name, data, body, text }, { resolved, assignedSkills, globalSkillsOnly });
       w = { kind: 'agent', name: e.name, src, dest: path.join(p.paths.agentsDir, conv.file), ...(conv.generated ? { content: conv.content } : {}) };
     }
     if (done.has(w.dest)) {
