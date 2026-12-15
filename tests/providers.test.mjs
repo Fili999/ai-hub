@@ -160,9 +160,13 @@ test('assigned skills in converted agents and tokens.globalSkillsOnly scoped syn
     { name: 'montaggio-video', description: 'Video editing with ffmpeg.', file: '/hub/skills/own/montaggio-video/SKILL.md' },
     { name: 'extra-skill', description: 'Linked via registry.json.', file: '/hub/skills/external/extra-skill/SKILL.md' },
   ];
-  const block = formatAssignedSkillsBlock(assigned);
+  const block = formatAssignedSkillsBlock([
+    ...assigned,
+    { name: 'win-skill', description: 'Windows path check.', file: 'C:\\Users\\runner\\hub\\skills\\win-skill\\SKILL.md' },
+  ]);
   assert.match(block, /^## Assigned Hub Skills/m);
   assert.match(block, /\*\*montaggio-video\*\* — Video editing with ffmpeg\.: `\/hub\/skills\/own\/montaggio-video\/SKILL\.md`/);
+  assert.match(block, /`C:\/Users\/runner\/hub\/skills\/win-skill\/SKILL\.md`/);
 
   for (const id of ['codex', 'antigravity', 'opencode']) {
     const conv = convertAgent(providers[id], agent, { assignedSkills: assigned });

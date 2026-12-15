@@ -102,7 +102,7 @@ export function formatAssignedSkillsBlock(assignedSkills = []) {
     .map((s) => {
       const cleanDesc = String(s.description ?? '').replace(/[`\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
       const short = cleanDesc.length > 140 ? `${cleanDesc.slice(0, 137)}...` : cleanDesc;
-      const cleanFile = String(s.file).replace(/[`\r\n]+/g, '');
+      const cleanFile = String(s.file).replace(/[`\r\n]+/g, '').replace(/\\/g, '/');
       return `- **${s.name}**${short ? ` — ${short}` : ''}: \`${cleanFile}\``;
     });
   if (!items.length) return '';
