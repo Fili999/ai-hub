@@ -18,7 +18,7 @@ export const NODE_VERSION = process.env.AI_HUB_NODE_VERSION || '24.15.0';
 
 // What ships inside the app. Everything else in the repository (tests, packaging, site, personal notes) stays out.
 export const SHIPPED_DIRS = ['ui', 'scripts', 'i18n', 'templates', 'docs', 'workflows', 'skills/own', '.githooks'];
-export const SHIPPED_FILES = ['hub.config.json', 'dependencies.json', 'providers.json', 'package.json', 'GUIDE.md', '.gitignore', '.gitattributes', 'memory/README.md'];
+export const SHIPPED_FILES = ['hub.config.json', 'dependencies.json', 'providers.json', 'package.json', 'GUIDE.md', 'GUIDE.it.md', '.gitignore', '.gitattributes', 'memory/README.md'];
 // Each person starts with their own empty copies, whatever this repository's copies contain.
 export const BLANK_FILES = {
   'registry.json': { version: 1, overrides: {} },

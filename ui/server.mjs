@@ -131,7 +131,7 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
     }
   };
 
-  const watchKey = () => `${fingerprint(root)}|${statListKey(['dependencies.json', 'docs/guide.md', 'package.json', 'settings.json', 'teams.json', 'hub.config.json', 'providers.json'])}|ram:${ramWatchKey()}`;
+  const watchKey = () => `${fingerprint(root)}|${statListKey(['dependencies.json', 'docs/guide.md', 'docs/guide.it.md', 'package.json', 'settings.json', 'teams.json', 'hub.config.json', 'providers.json'])}|ram:${ramWatchKey()}`;
   const syncWatchKey = () => `${fingerprint(root)}|${statListKey(['settings.json', 'providers.json'])}`;
 
   const cached = (name, ttlMs, compute, { force = false } = {}) => {
@@ -345,14 +345,16 @@ export async function startServer({ root = HUB_ROOT, port = 4173, strictPort = f
     },
 
     'GET /api/guide': (_b, q) => {
-      return { markdown: cached('guide', 30000, () => renderGuide(root, { machine: true }), { force: q.get('refresh') === '1' }) };
+      const reqLang = q.get('lang');
+      const lang = reqLang === 'en' || reqLang === 'it' ? reqLang : hubLanguage(root);
+      return { markdown: cached(`guide:${lang}`, 30000, () => renderGuide(root, { machine: true, lang }), { force: q.get('refresh') === '1' }) };
     },
 
     'GET /api/system': (_b, q) =>
       q.get('only') === 'machine'
         ? { machine: machineInfo(root) } // the Welcome page needs only this (instant); the full check below runs every program
         : cached(
-        'system',
+        `system:${hubLanguage(root)}`,
         20000,
         () => {
           const deps = loadDependencies(root);

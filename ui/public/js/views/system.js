@@ -4,7 +4,7 @@ import { api } from '../api.js';
 import { store } from '../store.js';
 import { toast } from '../ui.js';
 import { guarded } from '../actions.js';
-import { t } from '../i18n.js';
+import { t, lang } from '../i18n.js';
 
 export default function create(ctx) {
   let sys = null;
@@ -72,7 +72,7 @@ export default function create(ctx) {
       h('td', null, h('strong', null, x.name), h('div', { class: 'hint' }, x.enabled ? t('ui.system.enabled') : t('ui.system.disabled'))),
       h('td', null, h('span', { class: `badge ${x.installed ? 'ok' : ''}` }, x.installed ? t('ui.system.installed') : t('ui.system.notInstalled'))),
       h('td', { class: 'mono hint' }, x.paths.skillsDir, h('br'), x.paths.agentsDir),
-      h('td', null, x.enabled ? state(x) : '—', x.sync.syncedAt ? h('div', { class: 'hint' }, new Date(x.sync.syncedAt).toLocaleString('en-US')) : null, x.enabled ? h('div', { class: 'hint' }, x.instructionsBlock ? t('ui.system.blockYes') : t('ui.system.blockNo')) : null)));
+      h('td', null, x.enabled ? state(x) : '—', x.sync.syncedAt ? h('div', { class: 'hint' }, new Date(x.sync.syncedAt).toLocaleString(lang === 'it' ? 'it-IT' : 'en-US')) : null, x.enabled ? h('div', { class: 'hint' }, x.instructionsBlock ? t('ui.system.blockYes') : t('ui.system.blockNo')) : null)));
     return h('section', { class: 'sec' },
       h('h2', null, t('ui.system.tools')),
       h('p', { class: 'hint' }, t('ui.system.toolsHint')),

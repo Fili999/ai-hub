@@ -92,6 +92,7 @@ ai-hub/
   bootstrap.sh           startup on Mac/Linux
   bootstrap.cmd          startup on Windows
   GUIDE.md               this guide (generated)
+  GUIDE.it.md            this guide in Italian (generated)
   CLAUDE.md              rules for Claude Code when working on the repo
   README.md              quick overview
 ```
@@ -124,7 +125,7 @@ At the start of every `SKILL.md` or agent file is frontmatter between two `---` 
 
 ### Categories
 
-| Category | Name | Items |
+| Id | Name | Items |
 |---|---|---|
 | `meta` | Hub and Orchestration | 10 |
 | `dev-app` | App Development | 2 |
@@ -285,7 +286,7 @@ All commands are run from the hub directory. This table is read directly from sc
 | `npm run ui` | Local web interface for the hub. Zero dependencies: Node built-in modules only. |
 | `npm run setup` | Guided setup of this computer: language, AI tools, security, programs (dependencies.json), git hooks, sync to your AI tools. |
 | `npm run needs` | Programs required by skills and agents: shows what is missing and installs if Settings allow Claude. |
-| `npm run guide` | Regenerate GUIDE.md with current hub state. |
+| `npm run guide` | Regenerate GUIDE.md and GUIDE.it.md with current hub state. |
 | `npm run inventory` | Automated inventory: scans skills/ and agents/ and generates index/skillindex.json. |
 | `npm run search` | Searchable catalog: find skills and agents by capability. |
 | `npm run route` | Task routing: mode of operation, workflow, capabilities and skills to use (used by orchestrator). |

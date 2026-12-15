@@ -1998,5 +1998,13 @@
   "ui.lab.mem.ramOwnerPlaceholder": "Owner agent (e.g. planner)",
   "ui.lab.mem.ramAllowPlaceholder": "Allowed peers (optional, comma-separated)",
   "ui.lab.monitor.coverageTitle": "Multi-tool Detection Coverage",
-  "ui.lab.monitor.coverageNote": "Active status and open questions work for every AI tool via RAM commands. Passive detection reads metadata-only local session files where supported (not an OS process spy)."
+  "ui.lab.monitor.coverageNote": "Active status and open questions work for every AI tool via RAM commands. Passive detection reads metadata-only local session files where supported (not an OS process spy).",
+  "settings.interface.language.valueLabel.it": "Italiano",
+  "settings.memory.ramDefaultVisibility.valueLabel.shared": "Shared across agents",
+  "settings.memory.ramDefaultVisibility.valueLabel.private": "Private to owning agent",
+  "tree.note.docsGuideIt": "Italian guide template (GUIDE.it.md is generated from here).",
+  "tree.note.guideItMd": "This guide in Italian (generated).",
+  "tree.note.readmeItMd": "Project overview (Italian).",
+  "ui.welcome.language": "Language",
+  "ui.welcome.languageHint": "Interface, guide and command messages."
 }

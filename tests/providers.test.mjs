@@ -145,7 +145,7 @@ test('sync to four tools: skills once in ~/.agents/skills, agents converted, onl
 });
 
 test('languages: English default, messages load, placeholders and fallback work', () => {
-  assert.deepEqual(Object.keys(LANGUAGES), ['en']);
+  assert.deepEqual(Object.keys(LANGUAGES), ['en', 'it']);
   const en = messages('en');
   assert.ok(Object.keys(en).length > 50, 'en messages loaded');
   assert.match(translator('en')('sync.pruned', { list: 'a' }), /^Removed .* a$/);

@@ -44,7 +44,9 @@ const NOTE_KEYS = {
   'docs/principles.md': 'tree.note.docsPrinciples',
   'docs/roadmap.md': 'tree.note.docsRoadmap',
   'docs/decisions.md': 'tree.note.docsDecisions',
+  'docs/guide.it.md': 'tree.note.docsGuideIt',
   'GUIDE.md': 'tree.note.guideMd',
+  'GUIDE.it.md': 'tree.note.guideItMd',
   tests: 'tree.note.tests',
   index: 'tree.note.index',
   'index/skillindex.json': 'tree.note.indexSkillindexJson',
@@ -59,6 +61,7 @@ const NOTE_KEYS = {
   'start.cmd': 'tree.note.startCmd',
   'start.command': 'tree.note.startCommand',
   'README.md': 'tree.note.readmeMd',
+  'README.it.md': 'tree.note.readmeItMd',
   'CLAUDE.md': 'tree.note.claudeMd',
   '.gitignore': 'tree.note.gitignore',
   '.gitattributes': 'tree.note.gitattributes',
@@ -78,7 +81,7 @@ export const NOTES = new Proxy(NOTE_KEYS, {
     return prop in target;
   },
 });
-const GENERATED = new Set(['index/skillindex.json', 'GUIDE.md']);
+const GENERATED = new Set(['index/skillindex.json', 'GUIDE.md', 'GUIDE.it.md']);
 
 const byName = (a, b) => a.name.localeCompare(b.name, 'en', { numeric: true, sensitivity: 'base' });
 

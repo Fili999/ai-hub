@@ -3,78 +3,78 @@
   "categories": {
     "meta": {
       "label": "Hub and Orchestration",
-      "keywords": ["orchestrator", "orchestrate", "catalog", "skill", "skills", "agent", "agents", "hub", "install", "assign"]
+      "keywords": ["orchestrator", "orchestrare", "orchestrate", "catalogo", "catalog", "skill", "skills", "agente", "agenti", "agent", "agents", "hub", "installare", "installa", "install", "assegnare", "assign"]
     },
     "dev-app": {
       "label": "App Development",
-      "keywords": ["app", "mobile", "flutter", "android", "ios", "swift", "kotlin", "application", "development", "programming", "coding", "code", "backend", "api", "database", "refactoring"]
+      "keywords": ["app", "mobile", "flutter", "android", "ios", "swift", "kotlin", "applicazione", "application", "sviluppo", "development", "programmazione", "programming", "coding", "codice", "code", "backend", "api", "database", "refactoring"]
     },
     "dev-web": {
       "label": "Web Development",
-      "keywords": ["site", "web", "website", "webpage", "page", "frontend", "html", "css", "javascript", "react", "nextjs", "landing", "deploy", "hosting"]
+      "keywords": ["sito", "site", "web", "website", "webpage", "pagina", "frontend", "html", "css", "javascript", "react", "nextjs", "landing", "deploy", "hosting"]
     },
     "video": {
       "label": "Video and Animation",
-      "keywords": ["video", "editing", "clip", "animation", "animated", "script", "screenplay", "voiceover", "subtitles", "captions", "youtube", "reel", "short", "ffmpeg", "thumbnail"]
+      "keywords": ["video", "montaggio", "editing", "clip", "animazione", "animation", "animato", "animated", "sceneggiatura", "script", "screenplay", "voiceover", "sottotitoli", "subtitles", "captions", "youtube", "reel", "short", "ffmpeg", "thumbnail", "miniatura"]
     },
     "social": {
       "label": "Content and Social Media",
-      "keywords": ["social", "post", "instagram", "tiktok", "facebook", "linkedin", "content", "caption", "hashtag", "editorial", "community", "newsletter"]
+      "keywords": ["social", "post", "instagram", "tiktok", "facebook", "linkedin", "contenuti", "content", "caption", "hashtag", "editoriale", "editorial", "community", "newsletter"]
     },
     "security": {
       "label": "Security",
-      "keywords": ["security", "pentest", "vulnerability", "vulnerabilities", "audit", "owasp", "hardening", "penetration", "dependencies", "secrets"]
+      "keywords": ["sicurezza", "security", "pentest", "vulnerabilita", "vulnerability", "vulnerabilities", "audit", "owasp", "hardening", "penetration", "dipendenze", "dependencies", "secrets"]
     },
     "marketing": {
       "label": "Marketing",
-      "keywords": ["marketing", "campaign", "campaigns", "promo", "promotion", "advertising", "ads", "brand", "funnel", "copywriting", "launch", "acquisition"]
+      "keywords": ["marketing", "campagna", "campaign", "campagne", "campaigns", "promo", "promozione", "promotion", "pubblicita", "advertising", "ads", "brand", "funnel", "copywriting", "lancio", "launch", "acquisizione", "acquisition"]
     },
     "business": {
       "label": "Business and Strategy",
-      "keywords": ["business", "plan", "market", "competitor", "competitors", "price", "pricing", "monetization", "strategy", "analysis", "feasibility"]
+      "keywords": ["business", "plan", "mercato", "market", "concorrenti", "competitor", "competitors", "prezzo", "price", "pricing", "monetizzazione", "monetization", "strategia", "strategy", "analisi", "analysis", "fattibilita", "feasibility"]
     },
     "project-mgmt": {
       "label": "Project Management",
-      "keywords": ["project", "projects", "scheduling", "schedule", "calendar", "task", "tasks", "roadmap", "planning", "deadline", "milestone", "todo", "sprint"]
+      "keywords": ["progetto", "project", "progetti", "projects", "schedulazione", "scheduling", "schedule", "calendario", "calendar", "task", "tasks", "roadmap", "planning", "pianificazione", "scadenza", "deadline", "milestone", "todo", "sprint"]
     },
     "research": {
       "label": "Research and Documentation",
-      "keywords": ["research", "search", "sources", "synthesis", "summary", "documentation", "comparison", "investigation"]
+      "keywords": ["ricerca", "research", "search", "fonti", "sources", "sintesi", "synthesis", "summary", "documentazione", "documentation", "confronto", "comparison", "approfondimento", "investigation"]
     },
     "testing": {
       "label": "Testing and Quality",
-      "keywords": ["test", "testing", "qa", "unit", "e2e", "debug", "bug", "regression", "quality"]
+      "keywords": ["test", "testing", "qa", "unit", "e2e", "debug", "bug", "regressione", "regression", "collaudo", "quality"]
     },
     "seo": {
       "label": "SEO",
-      "keywords": ["seo", "keyword", "keywords", "ranking", "backlink", "sitemap", "metadata", "positioning"]
+      "keywords": ["seo", "keyword", "keywords", "ranking", "backlink", "sitemap", "metadata", "posizionamento", "positioning"]
     },
     "design": {
       "label": "Design and Images",
-      "keywords": ["design", "ui", "ux", "graphics", "logo", "image", "images", "mockup", "figma", "palette", "icon", "icons"]
+      "keywords": ["design", "ui", "ux", "grafica", "graphics", "logo", "immagine", "image", "immagini", "images", "mockup", "figma", "palette", "icona", "icon", "icons"]
     },
     "data": {
       "label": "Data and Reports",
-      "keywords": ["data", "analytics", "dashboard", "sql", "csv", "excel", "chart", "charts", "report", "reports"]
+      "keywords": ["dati", "data", "analytics", "dashboard", "sql", "csv", "excel", "grafico", "chart", "charts", "report", "reports"]
     }
   },
   "synonymGroups": [
-    ["video", "movie", "clip"],
-    ["image", "images", "photo", "picture"],
-    ["site", "website", "web", "webpage"],
-    ["security", "safeguard"],
-    ["test", "testing", "check"],
-    ["research", "search", "lookup"],
-    ["script", "screenplay"],
-    ["editing", "edit", "montage"],
-    ["animation", "animated", "animate"],
-    ["programming", "coding", "code", "development", "develop"],
-    ["price", "pricing"],
-    ["competitor", "competitors", "competition"],
-    ["campaign", "campaigns"],
-    ["planning", "scheduling", "schedule", "calendar"],
-    ["application", "app", "mobile"],
-    ["bug", "debug", "error", "errors"],
-    ["vulnerability", "vulnerabilities", "flaw"]
+    ["video", "filmato", "clip"],
+    ["immagine", "immagini", "image", "images", "foto"],
+    ["sito", "website", "web", "pagina"],
+    ["sicurezza", "security"],
+    ["test", "testing", "collaudo"],
+    ["ricerca", "research", "search"],
+    ["sceneggiatura", "script", "copione", "screenplay"],
+    ["montaggio", "editing", "edit", "montare"],
+    ["animazione", "animation", "animato", "animare", "animated"],
+    ["programmazione", "coding", "codice", "code", "sviluppo", "development", "sviluppare"],
+    ["prezzo", "pricing", "price", "prezzi"],
+    ["concorrenti", "competitor", "competitors", "concorrenza"],
+    ["campagna", "campaign", "campagne"],
+    ["pianificazione", "planning", "schedulazione", "scheduling", "calendario"],
+    ["applicazione", "app", "mobile"],
+    ["errore", "bug", "debug", "errori"],
+    ["vulnerabilita", "vulnerability", "vulnerabilities", "falla"]
   ]
 }

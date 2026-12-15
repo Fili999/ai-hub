@@ -1,4 +1,4 @@
-// Welcome: the first-run configuration (also reachable later from Settings). AI tools, security, sync between
+// Welcome: the first-run configuration (also reachable later from Settings). Language, AI tools, security, sync between
 // computers; then the hub installs its skills and agents into the chosen tools. Nothing is installed on the system here:
 // programs are installed only by "npm run setup" in a terminal.
 import { h, clear, icon } from '../dom.js';
@@ -34,6 +34,16 @@ export default function create(ctx) {
   const check = (key, label, hint) =>
     h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: Boolean(choice[key]), onchange: (e) => (choice[key] = e.target.checked) }), h('span', null, h('strong', null, label), hint ? h('span', { class: 'hint' }, ` — ${hint}`) : null));
 
+  async function setLanguage(next) {
+    if (next === lang) return;
+    try {
+      await api.saveSettings({ 'interface.language': next });
+      location.reload(); // every message of the page comes from the server in the chosen language
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
   async function save() {
     busy = true;
     out = null;
@@ -57,6 +67,14 @@ export default function create(ctx) {
       return;
     }
     body.append(
+      sec(
+        t('ui.welcome.language'),
+        t('ui.welcome.languageHint'),
+        h('div', { class: 'seg' }, [
+          ['en', 'English'],
+          ['it', 'Italiano'],
+        ].map(([id, label]) => h('button', { type: 'button', class: lang === id ? 'on' : '', onclick: () => setLanguage(id) }, label))),
+      ),
       sec(
         t('ui.welcome.tools'),
         t('ui.welcome.toolsHint'),

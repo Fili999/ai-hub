@@ -233,8 +233,8 @@ export const SCHEMA = {
   'interface.language': {
     section: 'interface',
     type: 'enum',
-    values: ['en'],
-    valueLabels: { en: 'English' },
+    values: ['en', 'it'],
+    valueLabels: { en: 'English', it: 'Italiano' },
     default: 'en',
     label: 'Language',
     help: 'Language of the interface, the guide and command messages.',
