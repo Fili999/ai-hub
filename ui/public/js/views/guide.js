@@ -3,7 +3,7 @@ import { h, clear, icon } from '../dom.js';
 import { api } from '../api.js';
 import { store } from '../store.js';
 import { outline, renderMarkdown } from '../markdown.js';
-import { t } from '../i18n.js';
+import { t, lang } from '../i18n.js';
 
 export default function create(ctx) {
   let key = '';
@@ -42,7 +42,7 @@ export default function create(ctx) {
       observe();
       scroller.scrollTop = keepTop;
       clear(meta);
-      meta.append(h('span', null, t('ui.guide.updatedAt', { time: new Date().toLocaleTimeString('en-US') })), h('button', { class: 'btn small', type: 'button', onclick: () => load(true) }, icon('refresh', 15), t('ui.guide.reload')));
+      meta.append(h('span', null, t('ui.guide.updatedAt', { time: new Date().toLocaleTimeString(lang === 'it' ? 'it-IT' : 'en-US') })), h('button', { class: 'btn small', type: 'button', onclick: () => load(true) }, icon('refresh', 15), t('ui.guide.reload')));
     } catch (e) {
       clear(prose);
       prose.append(h('div', { class: 'banner warn' }, icon('warn'), h('div', null, t('ui.guide.loadError'), e.message)));

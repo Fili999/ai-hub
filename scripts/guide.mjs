@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Regenerate GUIDE.md with current hub state.
-//   node scripts/guide.mjs [--check] [--stdout] [--machine] [--quiet]
+// Regenerate GUIDE.md and GUIDE.it.md with current hub state.
+//   node scripts/guide.mjs [--check] [--stdout] [--machine] [--quiet] [--lang en|it]
 //   --check    dry run: exits with 1 if guide is outdated
 //   --stdout   prints guide instead of writing to disk (with --machine includes this computer's state)
 import fs from 'node:fs';
 import { HUB_ROOT, parseArgs } from './lib/util.mjs';
-import { GUIDE_FILE, guideFilePath, refreshGuide, renderGuide } from './lib/guide.mjs';
-import { tFor } from './lib/i18n.mjs';
+import { GUIDE_FILE_EN, GUIDE_FILE_IT, guideFilePath, refreshGuide, renderGuide } from './lib/guide.mjs';
+import { hubLanguage, tFor } from './lib/i18n.mjs';
 
 const t = tFor(HUB_ROOT);
 const { flags } = parseArgs(process.argv.slice(2), {
@@ -14,15 +14,24 @@ const { flags } = parseArgs(process.argv.slice(2), {
   string: ['lang'],
 });
 
+const lang = flags.lang || null;
+
 if (flags.stdout) {
-  process.stdout.write(renderGuide(HUB_ROOT, { machine: Boolean(flags.machine) }));
+  process.stdout.write(renderGuide(HUB_ROOT, { machine: Boolean(flags.machine), lang: lang || hubLanguage(HUB_ROOT) }));
 } else if (flags.check) {
-  const file = guideFilePath(HUB_ROOT);
-  const fresh = renderGuide(HUB_ROOT);
-  const same = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === fresh;
-  if (!flags.quiet) console.log(same ? t('guide.upToDate', { file: GUIDE_FILE }) : t('guide.outdated', { file: GUIDE_FILE }));
-  process.exit(same ? 0 : 1);
+  const langs = lang ? [lang] : ['en', 'it'];
+  let allGood = true;
+  for (const l of langs) {
+    const file = guideFilePath(HUB_ROOT, l);
+    const fresh = renderGuide(HUB_ROOT, { lang: l });
+    const same = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === fresh;
+    if (!same) allGood = false;
+  }
+  const relFile = lang === 'it' ? GUIDE_FILE_IT : GUIDE_FILE_EN;
+  if (!flags.quiet) console.log(allGood ? t('guide.upToDate', { file: relFile }) : t('guide.outdated', { file: relFile }));
+  process.exit(allGood ? 0 : 1);
 } else {
-  const { changed } = refreshGuide(HUB_ROOT);
-  if (!flags.quiet) console.log(changed ? t('guide.updated', { file: GUIDE_FILE }) : t('guide.alreadyUpToDate', { file: GUIDE_FILE }));
+  const { changed } = refreshGuide(HUB_ROOT, { lang });
+  const relFile = lang === 'it' ? GUIDE_FILE_IT : GUIDE_FILE_EN;
+  if (!flags.quiet) console.log(changed ? t('guide.updated', { file: relFile }) : t('guide.alreadyUpToDate', { file: relFile }));
 }

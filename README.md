@@ -15,6 +15,8 @@
 [![Zero dependencies](https://img.shields.io/badge/npm%20dependencies-0-7ee0a8.svg)](package.json)
 [![Windows · macOS · Linux](https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-ffb454.svg)](#download)
 
+**English** &nbsp;·&nbsp; [Italiano](README.it.md)
+
 [**⬇ Download**](#download) &nbsp;·&nbsp; [Quick start](#quick-start) &nbsp;·&nbsp; [Context & Lab](#context-engineering--ai-hub-lab) &nbsp;·&nbsp; [Features](#features) &nbsp;·&nbsp; [Works with](#works-with) &nbsp;·&nbsp; [Screenshots](#screenshots) &nbsp;·&nbsp; [Docs](#documentation)
 
 </div>
@@ -199,7 +201,7 @@ Everything is a readable file; the interface, **Lab** and guided setup edit the 
 
 ## Documentation
 
-[Guide](GUIDE.md) (generated, always current) · [Architecture](docs/architecture.md) · [Contracts](docs/contracts.md) · [Naming](docs/naming.md) · [Security](docs/security.md) · [Packaged Apps](packaging/README.md).
+[Guide](GUIDE.md) · [Guida in italiano](GUIDE.it.md) (generated, always current) · [Architecture](docs/architecture.md) · [Contracts](docs/contracts.md) · [Naming](docs/naming.md) · [Security](docs/security.md) · [Packaged Apps](packaging/README.md).
 
 ## Contributing
 

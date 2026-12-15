@@ -5,7 +5,10 @@
       "id": "node",
       "name": "Node.js",
       "level": "required",
-      "why": "Runs every hub script and the web interface.",
+      "why": {
+        "en": "Runs every hub script and the web interface.",
+        "it": "Esegue tutti gli script dell'hub e l'interfaccia grafica."
+      },
       "check": {
         "command": "node",
         "args": [
@@ -29,7 +32,10 @@
       "id": "git",
       "name": "Git",
       "level": "required",
-      "why": "Installs skills and agents from GitHub and, if you turn it on, syncs the hub between your computers.",
+      "why": {
+        "en": "Installs skills and agents from GitHub and, if you turn it on, syncs the hub between your computers.",
+        "it": "Installa skill e agenti da GitHub e, se lo attivi, sincronizza l'hub tra i tuoi computer."
+      },
       "check": {
         "command": "git",
         "args": [
@@ -53,7 +59,10 @@
       "id": "claude",
       "name": "Claude Code",
       "level": "optional",
-      "why": "AI tool: reads the hub's skills and agents from ~/.claude. Install it only if you use it.",
+      "why": {
+        "en": "AI tool: reads the hub's skills and agents from ~/.claude. Install it only if you use it.",
+        "it": "Sistema AI: legge skill e agenti dell'hub da ~/.claude. Installalo solo se lo usi."
+      },
       "check": {
         "command": "claude",
         "args": [
@@ -81,7 +90,10 @@
       "id": "codex",
       "name": "Codex CLI (OpenAI)",
       "level": "optional",
-      "why": "AI tool: reads skills from ~/.agents/skills and agents from ~/.codex/agents. Install it only if you use it.",
+      "why": {
+        "en": "AI tool: reads skills from ~/.agents/skills and agents from ~/.codex/agents. Install it only if you use it.",
+        "it": "Sistema AI: legge le skill da ~/.agents/skills e gli agenti da ~/.codex/agents. Installalo solo se lo usi."
+      },
       "check": {
         "command": "codex",
         "args": [
@@ -108,7 +120,10 @@
       "id": "antigravity",
       "name": "Antigravity CLI",
       "level": "optional",
-      "why": "AI tool: reads skills from ~/.gemini/config/skills and agents from ~/.gemini/config/agents. Install it only if you use it.",
+      "why": {
+        "en": "AI tool: reads skills from ~/.gemini/config/skills and agents from ~/.gemini/config/agents. Install it only if you use it.",
+        "it": "Sistema AI: legge le skill da ~/.gemini/config/skills e gli agenti da ~/.gemini/config/agents. Installalo solo se lo usi."
+      },
       "check": {
         "command": "agy"
       },
@@ -118,7 +133,10 @@
       "id": "opencode",
       "name": "OpenCode (local models)",
       "level": "optional",
-      "why": "AI tool for local models (Ollama, LM Studio…) and many providers: reads skills from ~/.agents/skills and agents from ~/.config/opencode/agents.",
+      "why": {
+        "en": "AI tool for local models (Ollama, LM Studio…) and many providers: reads skills from ~/.agents/skills and agents from ~/.config/opencode/agents.",
+        "it": "Sistema AI per modelli locali (Ollama, LM Studio…) e molti provider: legge le skill da ~/.agents/skills e gli agenti da ~/.config/opencode/agents."
+      },
       "check": {
         "command": "opencode",
         "args": [
@@ -145,7 +163,10 @@
       "id": "uv",
       "name": "uv",
       "level": "recommended",
-      "why": "Installs Python tools such as NVIDIA SkillSpector (downloads the Python version it needs by itself).",
+      "why": {
+        "en": "Installs Python tools such as NVIDIA SkillSpector (downloads the Python version it needs by itself).",
+        "it": "Installa strumenti Python come NVIDIA SkillSpector (scarica da solo la versione di Python che serve)."
+      },
       "check": {
         "command": "uv",
         "args": [
@@ -168,7 +189,10 @@
       "id": "skillspector",
       "name": "NVIDIA SkillSpector",
       "level": "recommended",
-      "why": "Scans skills and agents downloaded from GitHub for security problems before they are installed (Settings → Security). Apache-2.0.",
+      "why": {
+        "en": "Scans skills and agents downloaded from GitHub for security problems before they are installed (Settings → Security). Apache-2.0.",
+        "it": "Analizza la sicurezza di skill e agenti scaricati da GitHub prima di installarli (Impostazioni → Sicurezza). Apache-2.0."
+      },
       "check": {
         "command": "skillspector",
         "args": [
@@ -198,7 +222,10 @@
       "id": "gh",
       "name": "GitHub CLI",
       "level": "optional",
-      "why": "Handy for private repositories (gh auth login) and for creating repositories from the terminal.",
+      "why": {
+        "en": "Handy for private repositories (gh auth login) and for creating repositories from the terminal.",
+        "it": "Comodo per i repository privati (gh auth login) e per creare repository dal terminale."
+      },
       "check": {
         "command": "gh",
         "args": [

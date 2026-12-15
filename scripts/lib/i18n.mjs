@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const LANGUAGES = { en: 'English' };
+export const LANGUAGES = { en: 'English', it: 'Italiano' };
 export const DEFAULT_LANGUAGE = 'en';
 const I18N_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'i18n');
 const cache = new Map();

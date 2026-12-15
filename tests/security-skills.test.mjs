@@ -101,7 +101,7 @@ test('installing a hostile skill executes nothing and changes nothing outside th
   assert.equal(fs.readFileSync(path.join(root, 'settings.json'), 'utf8'), settingsBefore, 'security settings untouched');
   const after = snapshotTree(root);
   const changed = Object.keys(after).filter((f) => before[f] !== after[f]).map((f) => f.split(path.sep).join('/'));
-  for (const f of changed) assert.match(f, /^(skills\/external\/|manifest\.lock\.json$|registry\.json$|index\/|docs\/|GUIDE\.md$|\.tmp\/)/, `unexpected change: ${f}`);
+  for (const f of changed) assert.match(f, /^(skills\/external\/|manifest\.lock\.json$|registry\.json$|index\/|docs\/|GUIDE(?:\.it)?\.md$|\.tmp\/)/, `unexpected change: ${f}`);
   const entry = JSON.parse(fs.readFileSync(path.join(root, 'manifest.lock.json'), 'utf8')).entries[0];
   assert.match(entry.approval.hash, /^sha256:[0-9a-f]{64}$/);
   assert.match(entry.source.commit, /^[0-9a-f]{40}$/, 'origin, commit and hash are recorded for every external item');
