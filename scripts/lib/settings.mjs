@@ -151,6 +151,15 @@ export const SCHEMA = {
       'Automatic derives the budget from Token saving level (off: 16k, light: 10k, medium: 6k, max: 3k). ' +
       'Mandatory quality and security policies are never evicted.',
   },
+  'tokens.globalSkillsOnly': {
+    section: 'tokens',
+    type: 'boolean',
+    default: false,
+    label: 'Sync only global skills to AI tool skill folders',
+    help:
+      'When enabled, skills assigned to specific agents (scope: assigned) are omitted from global AI tool skill directories (~/.claude/skills, ~/.gemini/config/skills, ~/.agents/skills) ' +
+      'so their descriptions do not consume system-prompt skill budget in every session. Assigned agents still receive direct paths to read their skills on demand.',
+  },
   'usage.fromTranscripts': {
     section: 'usage',
     type: 'boolean',

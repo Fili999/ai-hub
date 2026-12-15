@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { REPO, cleanupAfter, makeHub, mktmp, run, write } from './helpers.mjs';
-import { agentEffort, agentModel, convertAgent, loadProviders, providerPaths, providerProblems } from '../scripts/lib/providers.mjs';
+import { agentEffort, agentModel, convertAgent, formatAssignedSkillsBlock, loadProviders, providerPaths, providerProblems } from '../scripts/lib/providers.mjs';
 import { LANGUAGES, messages, translator } from '../scripts/lib/i18n.mjs';
 
 cleanupAfter();
@@ -153,4 +153,66 @@ test('languages: English default, messages load, placeholders and fallback work'
   const root = makeHub();
   const r = run('sync.mjs', ['--provider', 'nope'], { root, env: { AI_HUB_LANG: '' } });
   assert.match(r.err, /Unknown AI tool/, 'no language set: English');
+});
+
+test('assigned skills in converted agents and tokens.globalSkillsOnly scoped sync', () => {
+  const assigned = [
+    { name: 'montaggio-video', description: 'Video editing with ffmpeg.', file: '/hub/skills/own/montaggio-video/SKILL.md' },
+    { name: 'extra-skill', description: 'Linked via registry.json.', file: '/hub/skills/external/extra-skill/SKILL.md' },
+  ];
+  const block = formatAssignedSkillsBlock(assigned);
+  assert.match(block, /^## Assigned Hub Skills/m);
+  assert.match(block, /\*\*montaggio-video\*\* — Video editing with ffmpeg\.: `\/hub\/skills\/own\/montaggio-video\/SKILL\.md`/);
+
+  for (const id of ['codex', 'antigravity', 'opencode']) {
+    const conv = convertAgent(providers[id], agent, { assignedSkills: assigned });
+    assert.match(conv.content, /Assigned Hub Skills/, id);
+    assert.match(conv.content, /montaggio-video/, id);
+    assert.match(conv.content, /extra-skill/, id);
+  }
+
+  // Claude: registry-linked skill adds frontmatter skills + assigned skills block; globalSkillsOnly strips unplaced frontmatter skills
+  const claudeBase = {
+    name: 'producer',
+    data: { name: 'producer', description: 'Produces videos.', skills: 'montaggio-video' },
+    body: 'You are a producer.\n',
+    text: '---\nname: producer\ndescription: Produces videos.\nskills: montaggio-video\n---\nYou are a producer.\n',
+  };
+  assert.equal(convertAgent(providers.claude, claudeBase, { assignedSkills: [assigned[0]], globalSkillsOnly: false }).generated, false, 'declared skill only + global sync: keep raw symlink');
+  const claudeLinked = convertAgent(providers.claude, claudeBase, { assignedSkills: assigned, globalSkillsOnly: false });
+  assert.equal(claudeLinked.generated, true);
+  assert.match(claudeLinked.content, /^skills: montaggio-video, extra-skill$/m);
+  assert.match(claudeLinked.content, /## Assigned Hub Skills/);
+
+  const claudeScoped = convertAgent(providers.claude, claudeBase, { assignedSkills: [assigned[0]], globalSkillsOnly: true });
+  assert.equal(claudeScoped.generated, true);
+  assert.doesNotMatch(claudeScoped.content, /^skills:/m, 'omits unplaced skills frontmatter when globalSkillsOnly is on');
+  assert.match(claudeScoped.content, /\/hub\/skills\/own\/montaggio-video\/SKILL\.md/);
+
+  // End-to-end sync: first sync all skills, then enable tokens.globalSkillsOnly and verify pruning + agent injection
+  const root = makeHub();
+  assert.equal(run('link.mjs', ['add', 'agent:producer', 'skill:sottotitoli'], { root }).code, 0);
+  const home = mktmp();
+  const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), AI_HUB_LANG: 'en' };
+  let r = run('sync.mjs', ['--provider', 'claude,codex,antigravity,opencode', '--mode', 'copy'], { root, env });
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.ok(fs.existsSync(path.join(home, '.gemini/config/skills/montaggio-video/SKILL.md')));
+  assert.ok(fs.existsSync(path.join(home, '.gemini/config/skills/sottotitoli/SKILL.md')));
+  assert.ok(fs.existsSync(path.join(home, '.gemini/config/skills/seo-audit/SKILL.md')));
+  assert.match(fs.readFileSync(path.join(home, '.gemini/config/agents/producer.md'), 'utf8'), /sottotitoli\/SKILL\.md/);
+  assert.match(fs.readFileSync(path.join(home, '.codex/agents/producer.toml'), 'utf8'), /montaggio-video\/SKILL\.md/);
+
+  write(root, 'settings.json', JSON.stringify({ version: 1, security: { skillspector: 'off' }, tokens: { globalSkillsOnly: true } }));
+  r = run('sync.mjs', ['--provider', 'claude,codex,antigravity,opencode', '--mode', 'copy'], { root, env });
+  assert.equal(r.code, 0, r.err + r.out);
+  assert.ok(!fs.existsSync(path.join(home, '.gemini/config/skills/montaggio-video')), 'assigned skill pruned from global Antigravity skills');
+  assert.ok(!fs.existsSync(path.join(home, '.gemini/config/skills/sottotitoli')), 'registry-linked skill pruned from global Antigravity skills');
+  assert.ok(!fs.existsSync(path.join(home, '.claude/skills/montaggio-video')), 'assigned skill pruned from global Claude skills');
+  assert.ok(!fs.existsSync(path.join(home, '.agents/skills/montaggio-video')), 'assigned skill pruned from shared Codex/OpenCode skills');
+  assert.ok(fs.existsSync(path.join(home, '.gemini/config/skills/seo-audit/SKILL.md')), 'unassigned global skill stays synced');
+  const claudeProducer = fs.readFileSync(path.join(home, '.claude/agents/producer.md'), 'utf8');
+  assert.doesNotMatch(claudeProducer, /^skills:/m);
+  assert.match(claudeProducer, /## Assigned Hub Skills/);
+  assert.match(claudeProducer, /montaggio-video\/SKILL\.md/);
+  assert.match(claudeProducer, /sottotitoli\/SKILL\.md/);
 });
